@@ -1,5 +1,5 @@
-name: CI RustWrt TR3000 Phase3
-# Single merged pipeline (Phase 2):
+name: CI RustRouter TR3000 Stage1
+# RustRouter stage 1 (owrt-ctrl transactional rollback) pipeline:
 # rust-check -> rust-cross -> openwrt-build -> image-verify -> release(tag)
 # Target: Cudy TR3000 v1 512MB+256MB, profile cudy_tr3000-256mb-v1.
 # Cloud build only. This workflow never flashes a device.
@@ -12,7 +12,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: rustwrt-${{ github.ref }}
+  group: rustrouter-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   rust-check:
@@ -20,13 +20,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap Phase3 tarball if uploaded via web UI
+      - name: Bootstrap stage1 tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f package/rustwrt/Makefile ] && [ -f rustwrt-phase3.tar.gz ]; then
-            tar xzf rustwrt-phase3.tar.gz --strip-components=1
+          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage1.tar.gz ]; then
+            tar xzf rustrouter-stage1.tar.gz --strip-components=1
           fi
-          test -f package/rustwrt/Makefile
+          test -f package/owrt-ctrl/Makefile
           test -f rust/Cargo.toml
       - name: cargo test
         run: cd rust && cargo test --locked
@@ -38,26 +38,26 @@ jobs:
     container: messense/rust-musl-cross:aarch64-musl
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap Phase3 tarball if uploaded via web UI
+      - name: Bootstrap stage1 tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f package/rustwrt/Makefile ] && [ -f rustwrt-phase3.tar.gz ]; then
-            tar xzf rustwrt-phase3.tar.gz --strip-components=1
+          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage1.tar.gz ]; then
+            tar xzf rustrouter-stage1.tar.gz --strip-components=1
           fi
       - name: Cross build aarch64 musl (MT7981)
         run: |
           set -eu
           cd rust
           cargo build --release --locked --target aarch64-unknown-linux-musl
-          bin=target/aarch64-unknown-linux-musl/release/rustwrt
+          bin=target/aarch64-unknown-linux-musl/release/owrt-ctrl
           ls -lh "$bin"; sha256sum "$bin"
           size=$(wc -c < "$bin")
           [ "$size" -le 6291456 ] || { echo "FAIL binary $size > 6MB budget"; exit 1; }
           file "$bin" || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: rustwrt-aarch64-musl
-          path: rust/target/aarch64-unknown-linux-musl/release/rustwrt
+          name: owrt-ctrl-aarch64-musl
+          path: rust/target/aarch64-unknown-linux-musl/release/owrt-ctrl
           if-no-files-found: error
 
   openwrt-build:
@@ -66,13 +66,13 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap Phase3 tarball if uploaded via web UI
+      - name: Bootstrap stage1 tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f package/rustwrt/Makefile ] && [ -f rustwrt-phase3.tar.gz ]; then
-            tar xzf rustwrt-phase3.tar.gz --strip-components=1
+          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage1.tar.gz ]; then
+            tar xzf rustrouter-stage1.tar.gz --strip-components=1
           fi
-          test -f package/rustwrt/Makefile
+          test -f package/owrt-ctrl/Makefile
       - name: Free disk + build deps
         run: |
           set -eu
@@ -98,20 +98,21 @@ jobs:
           restore-keys: |
             tr3000-${{ hashFiles('configs/tr3000-256mb.config') }}-
             tr3000-
-      - name: Feeds + inject rustwrt package
+      - name: Feeds + inject owrt-ctrl package
         run: |
           set -eu
           cd immortalwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
-          cp -r ../package/rustwrt package/rustwrt
-          test -f package/rustwrt/Makefile
+          cp -r ../package/owrt-ctrl package/owrt-ctrl
+          test -f package/owrt-ctrl/Makefile
           test -f include/rust-package.mk
           cp ../configs/tr3000-256mb.config .config
           make defconfig
           grep -q "^CONFIG_TARGET_mediatek_filogic_DEVICE_cudy_tr3000-256mb-v1=y" .config
-          grep -q "^CONFIG_PACKAGE_rustwrt=y" .config || { echo "FAIL rustwrt not selected"; grep -i rust .config || true; exit 1; }
-          grep -i "libstd-rust" .config || echo "note: libstd-rust not selected (static, ok per run #6)"
+          grep -q "^CONFIG_PACKAGE_owrt-ctrl=y" .config || { echo "FAIL owrt-ctrl not selected"; grep -i rust .config || true; exit 1; }
+          grep -q "^RUST_PREFER_DYNAMIC:=0" package/owrt-ctrl/Makefile || { echo "FAIL RUST_PREFER_DYNAMIC:=0 missing in Makefile"; exit 1; }
+          grep -i "libstd-rust" .config || echo "note: libstd-rust not selected (expected, static libstd)"
           grep -q "^CONFIG_USE_RUST_TOOLCHAIN=y" .config || { echo "FAIL rust toolchain off"; grep -i rust .config || true; exit 1; }
           grep -q "^CONFIG_PACKAGE_luci=y" .config || { echo "FAIL luci not selected"; exit 1; }
           grep -q "^CONFIG_PACKAGE_luci-ssl-openssl=y" .config || { echo "FAIL luci-ssl-openssl not selected"; grep -i luci-ssl .config || true; exit 1; }
@@ -129,7 +130,11 @@ jobs:
           cp immortalwrt/bin/targets/mediatek/filogic/*cudy_tr3000-256mb-v1* out/
           cp immortalwrt/bin/targets/mediatek/filogic/sha256sums immortalwrt/bin/targets/mediatek/filogic/config.buildinfo immortalwrt/bin/targets/mediatek/filogic/profiles.json out/
           ls -lh out/
-          sh scripts/verify-image.sh out
+          rootfs=$(find immortalwrt/build_dir -type d -path "*/root-mediatek" | head -n1)
+          [ -n "$rootfs" ] || { echo "FAIL staging rootfs not found"; exit 1; }
+          echo "rootfs=$rootfs"
+          grep -i "RUST_PREFER_DYNAMIC" out/config.buildinfo || echo "note: CONFIG_RUST_PREFER_DYNAMIC absent in config.buildinfo"
+          sh scripts/verify-image.sh out "$rootfs"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: firmware-cudy_tr3000-256mb-v1
@@ -142,11 +147,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap Phase3 tarball if uploaded via web UI
+      - name: Bootstrap stage1 tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f scripts/verify-image.sh ] && [ -f rustwrt-phase3.tar.gz ]; then
-            tar xzf rustwrt-phase3.tar.gz --strip-components=1
+          if [ ! -f scripts/verify-image.sh ] && [ -f rustrouter-stage1.tar.gz ]; then
+            tar xzf rustrouter-stage1.tar.gz --strip-components=1
           fi
       - name: Download firmware artifact + re-verify
         env:
@@ -173,4 +178,4 @@ jobs:
         run: |
           set -eu
           gh run download "${{ github.run_id }}" -n firmware-cudy_tr3000-256mb-v1 -D out
-          gh release create "${{ github.ref_name }}" out/* --title "RustWrt TR3000 ${{ github.ref_name }}" --notes "Cudy TR3000 256MB v1 (cudy_tr3000-256mb-v1). Verify sha256 + backup Factory before any flash." || gh release upload "${{ github.ref_name }}" out/* --clobber
+          gh release create "${{ github.ref_name }}" out/* --title "RustRouter TR3000 stage1 ${{ github.ref_name }}" --notes "Cudy TR3000 256MB v1 (cudy_tr3000-256mb-v1). Verify sha256 + backup Factory before any flash." || gh release upload "${{ github.ref_name }}" out/* --clobber
