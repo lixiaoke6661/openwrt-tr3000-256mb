@@ -22,7 +22,14 @@
 //! Origin when present (403); /api/system and /api/status also
 //! require the token (panel HTML and /healthz stay public).
 //! Cross-process flock serializes CLI/serve/watchdog; pending
-//! intent is written before any UCI change.
+//! intent is written before any UCI change. Stage 3 fix3 (0.3.3,
+//! third review): confirm window starts after apply+health (intent
+//! deadline carries a grace period, refreshed on success); snapshot
+//! pruning is mtime-ordered and never deletes the pending snapshot;
+//! LAN-IP health check runs with a timeout and degrades to a UCI
+//! check (explicitly noted) when ip/br-lan is unavailable; flock
+//! failure is strict -- write operations refuse instead of silently
+//! losing cross-process protection.
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -100,24 +107,34 @@ fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"").replace
 // against each other. Poison-tolerant; flock releases on close.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
-struct StateGuard { _mutex: MutexGuard<'static, ()>, _file: Option<fs::File> }
+struct StateGuard { _mutex: MutexGuard<'static, ()>, _file: fs::File }
 fn ensure_state_dir(s: &Settings) -> Result<(), String> {
     fs::create_dir_all(&s.state_dir).map_err(|e| e.to_string())?;
     // Snapshots may contain WiFi passwords: owner-only.
     let _ = fs::set_permissions(&s.state_dir, fs::Permissions::from_mode(0o700));
     Ok(())
 }
-fn lock_state(s: &Settings) -> StateGuard {
+/// Strict state lock for every write path. Any failure (state dir
+/// unusable, .lock unopenable, flock error) is logged and returned:
+/// writes refuse rather than silently losing cross-process
+/// protection. Read-only paths do not take this lock at all.
+fn lock_state(s: &Settings) -> Result<StateGuard, String> {
     let mutex = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let file = ensure_state_dir(s).ok().and_then(|()| {
-        fs::OpenOptions::new().create(true).write(true)
-            .mode(0o600).open(s.state_dir.join(".lock")).ok()
-    });
-    if let Some(f) = &file {
-        // LOCK_EX=2; blocking. Failure is non-fatal (mutex still held).
-        unsafe { flock(f.as_raw_fd(), 2); }
+    let fail = |what: &str, e: &dyn std::fmt::Display| -> String {
+        let msg = format!("state lock failed ({what}): {e}; refusing write");
+        eprintln!("owrt-ctrl: {msg}");
+        msg
+    };
+    ensure_state_dir(s).map_err(|e| fail("state dir", &e))?;
+    let file = fs::OpenOptions::new().create(true).write(true)
+        .mode(0o600).open(s.state_dir.join(".lock"))
+        .map_err(|e| fail("open .lock", &e))?;
+    // LOCK_EX=2; blocking. A nonzero return means no cross-process
+    // lock: strict failure, never silent degradation.
+    if unsafe { flock(file.as_raw_fd(), 2) } != 0 {
+        return Err(fail("flock", &io::Error::last_os_error()));
     }
-    StateGuard { _mutex: mutex, _file: file }
+    Ok(StateGuard { _mutex: mutex, _file: file })
 }
 
 /// Monotonic seconds since boot; None = unreadable (fail-safe:
@@ -149,9 +166,20 @@ fn pending_expired(p: &Pending) -> bool {
 // Snapshot dir: one file per config present at snapshot time, plus
 // MANIFEST listing "present <name>" / "absent <name>" lines so restore
 // also removes configs that did not exist before the change.
+/// Caller must hold the state lock (apply path already does; the
+/// snapshot CLI takes it) so pruning cannot race a transaction.
 fn snapshot(s: &Settings, label: &str) -> Result<PathBuf, String> {
+    ensure_state_dir(s)?;
     let stamp = format!("{}-{}", now_epoch(), std::process::id());
-    let dir = s.snapshots_dir().join(format!("{stamp}-{label}"));
+    let base = s.snapshots_dir().join(format!("{stamp}-{label}"));
+    // Same-second/same-pid repeats must not overwrite an earlier
+    // snapshot (e.g. the pending one): pick a free suffix.
+    let mut dir = base.clone();
+    let mut n = 1;
+    while dir.exists() {
+        n += 1;
+        dir = PathBuf::from(format!("{}-{n}", base.display()));
+    }
     fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let mut manifest = String::new();
     for name in &s.configs {
@@ -212,22 +240,42 @@ fn restore(s: &Settings, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Snapshot dirs oldest-first by mtime (name as tiebreak). Name
+/// order alone is unsafe: a wall-clock jump backwards would make a
+/// fresh snapshot sort oldest and get pruned first.
+fn snapshots_by_mtime(s: &Settings) -> Vec<PathBuf> {
+    let mut dirs: Vec<(SystemTime, PathBuf)> = match fs::read_dir(s.snapshots_dir()) {
+        Ok(rd) => rd.flatten().map(|e| e.path()).filter(|p| p.is_dir())
+            .map(|p| {
+                let m = fs::metadata(&p).and_then(|md| md.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                (m, p)
+            }).collect(),
+        Err(_) => Vec::new(),
+    };
+    dirs.sort();
+    dirs.into_iter().map(|(_, p)| p).collect()
+}
 fn prune_snapshots(s: &Settings, keep: usize) {
-    if let Ok(rd) = fs::read_dir(s.snapshots_dir()) {
-        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path())
-            .filter(|p| p.is_dir()).collect();
-        dirs.sort();
-        while dirs.len() > keep {
-            let old = dirs.remove(0);
-            let _ = fs::remove_dir_all(old);
-        }
+    let dirs = snapshots_by_mtime(s);
+    if dirs.len() <= keep { return; }
+    // The pending transaction's snapshot is never pruned: deleting
+    // it would make rollback impossible and wedge future applies.
+    let protected = read_pending(s).map(|p| p.snapshot);
+    let is_protected = |d: &Path| match &protected {
+        Some(p) => d == p.as_path()
+            || (d.file_name().is_some() && d.file_name() == p.file_name()),
+        None => false,
+    };
+    let mut excess = dirs.len() - keep;
+    for old in &dirs {
+        if excess == 0 { break; }
+        if is_protected(old) { continue; }
+        if fs::remove_dir_all(old).is_ok() { excess -= 1; }
     }
 }
 fn latest_snapshot(s: &Settings) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = fs::read_dir(s.snapshots_dir()).ok()?
-        .flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-    dirs.sort();
-    dirs.pop()
+    snapshots_by_mtime(s).pop()
 }
 
 // ---------- external commands ----------
@@ -260,6 +308,52 @@ fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<(), S
             Err(e) => return Err(format!("run {prog}: {e}")),
         }
     }
+}
+struct Captured { success: bool, stdout: String, stderr: String }
+/// Run capturing stdout/stderr with a hard timeout (kill on expiry).
+/// Spawn errors keep their io kind so callers can tell "binary
+/// missing" (NotFound) from a real failure.
+fn run_capture_timeout(prog: &str, args: &[&str], timeout: Duration)
+    -> Result<Captured, io::Error>
+{
+    let mut child = Command::new(prog).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn()?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thr = thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(p) = out_pipe.as_mut() { let _ = p.read_to_end(&mut v); }
+        v
+    });
+    let err_thr = thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(p) = err_pipe.as_mut() { let _ = p.read_to_end(&mut v); }
+        v
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thr.join();
+                    let _ = err_thr.join();
+                    return Err(io::Error::new(io::ErrorKind::TimedOut,
+                        format!("{prog} timed out after {}s", timeout.as_secs())));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    Ok(Captured {
+        success: status.success(),
+        stdout: String::from_utf8_lossy(&out_thr.join().unwrap_or_default()).into_owned(),
+        stderr: String::from_utf8_lossy(&err_thr.join().unwrap_or_default()).into_owned(),
+    })
 }
 fn run_shell(cmd: &str) -> Result<(), String> {
     let parts: Vec<&str> = cmd.split_whitespace().collect();
@@ -386,16 +480,69 @@ fn health_ok_expected(expected_lan_ip: Option<&str>) -> (bool, String) {
             let cmd = env::var("OWRT_CTRL_LAN_ADDR_CMD")
                 .unwrap_or_else(|_| format!("ip -4 addr show {iface}"));
             let parts: Vec<&str> = cmd.split_whitespace().collect();
-            let out = if parts.is_empty() { None } else {
-                Command::new(parts[0]).args(&parts[1..]).output().ok()
+            // Timeout-bounded: a hung `ip` must not hold the state
+            // lock forever. ip missing / iface absent degrades to a
+            // UCI check, explicitly noted as unverified on the
+            // interface; ip present but address absent is a real
+            // failure, and a timeout is a failure too.
+            enum Lan { Present, Absent, Unavailable(String), Failed(String) }
+            let lan = if parts.is_empty() {
+                Lan::Unavailable("empty LAN addr command".into())
+            } else {
+                match run_capture_timeout(parts[0], &parts[1..], cmd_timeout()) {
+                    Ok(cap) if cap.success => {
+                        let has = cap.stdout
+                            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                            .any(|tok| tok == ip);
+                        if has { Lan::Present } else { Lan::Absent }
+                    }
+                    Ok(cap) => {
+                        let err = cap.stderr.to_ascii_lowercase();
+                        if err.contains("does not exist")
+                            || err.contains("cannot find device")
+                            || err.contains("no such device") {
+                            Lan::Unavailable(format!("interface {iface} not found"))
+                        } else {
+                            Lan::Failed(format!("lan addr command failed: {}",
+                                cap.stderr.trim()))
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound =>
+                        Lan::Unavailable(format!("{} not installed", parts[0])),
+                    Err(e) => Lan::Failed(e.to_string()),
+                }
             };
-            let has = out.as_ref().map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .split(|c: char| !(c.is_ascii_digit() || c == '.'))
-                    .any(|tok| tok == ip)
-            }).unwrap_or(false);
-            if has { notes.push(format!("lan {ip} present")); }
-            else { necessary_ok = false; notes.push(format!("lan {ip} NOT present")); }
+            match lan {
+                Lan::Present => notes.push(format!("lan {ip} present")),
+                Lan::Absent => {
+                    necessary_ok = false;
+                    notes.push(format!("lan {ip} NOT present"));
+                }
+                Lan::Failed(e) => {
+                    necessary_ok = false;
+                    notes.push(format!("lan {ip} check failed: {e}"));
+                }
+                Lan::Unavailable(why) => {
+                    // Degraded: UCI must at least agree with the
+                    // expected address. This does NOT prove the
+                    // interface carries it; the note says so.
+                    let uci = env::var("OWRT_CTRL_UCI")
+                        .unwrap_or_else(|_| "uci".into());
+                    let uci_ip = run_capture_timeout(
+                        &uci, &["-q", "get", "network.lan.ipaddr"], cmd_timeout())
+                        .ok().filter(|c| c.success)
+                        .map(|c| c.stdout.trim().to_string());
+                    if uci_ip.as_deref() == Some(ip) {
+                        notes.push(format!(
+                            "lan {ip} degraded check ({why}): UCI matches, interface unverified"));
+                    } else {
+                        necessary_ok = false;
+                        notes.push(format!(
+                            "lan {ip} degraded check ({why}): UCI has {:?}, mismatch",
+                            uci_ip));
+                    }
+                }
+            }
         }
     }
     if signals.is_empty() && expected_lan_ip.is_none() {
@@ -404,6 +551,11 @@ fn health_ok_expected(expected_lan_ip: Option<&str>) -> (bool, String) {
     let soft_ok = signals.is_empty() || signals.iter().any(|(ok, _)| *ok);
     (necessary_ok && soft_ok, notes.join(", "))
 }
+
+/// Extra seconds on the pending-intent deadline while apply is
+/// still running (snapshot/reload/health); replaced by the real
+/// confirm deadline before apply returns.
+const APPLY_GRACE_S: f64 = 120.0;
 
 // ---------- transaction engine ----------
 #[derive(Debug, Clone)]
@@ -464,7 +616,7 @@ fn read_pending(s: &Settings) -> Option<Pending> {
 /// Apply `key=value` UCI changes transactionally.
 /// Returns the pending transaction the caller must confirm in time.
 fn apply(s: &Settings, changes: &[String]) -> Result<Pending, String> {
-    let _guard = lock_state(s);
+    let _guard = lock_state(s)?;
     apply_locked(s, changes)
 }
 fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
@@ -477,9 +629,13 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
     let now = uptime_now().ok_or("uptime unreadable; refusing to apply")?;
     let boot = boot_id().ok_or("boot_id unreadable; refusing to apply")?;
     let snap = snapshot(s, "apply")?;
-    let pending = Pending {
+    // Intent deadline carries a grace period so snapshot/reload/
+    // health time does not eat the user's confirm window; it is
+    // refreshed to now+timeout once health passes (below). Power
+    // loss mid-apply still rolls back via boot_id change.
+    let mut pending = Pending {
         snapshot: snap,
-        deadline_uptime: now + s.timeout_s as f64,
+        deadline_uptime: now + s.timeout_s as f64 + APPLY_GRACE_S,
         boot_id: boot,
         legacy: false,
         token: format!("{}-{}", now_epoch(), std::process::id()),
@@ -510,11 +666,25 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
         let _ = rollback_locked(s);
         return Err(format!("health probe failed after apply ({why}), rolled back"));
     }
+    // Confirm window starts now, with the full timeout available.
+    match uptime_now() {
+        Some(now) => {
+            pending.deadline_uptime = now + s.timeout_s as f64;
+            if let Err(e) = write_pending(s, &pending) {
+                let _ = rollback_locked(s);
+                return Err(format!("refresh confirm window failed ({e}), rolled back"));
+            }
+        }
+        None => {
+            let _ = rollback_locked(s);
+            return Err("uptime unreadable after apply, rolled back".into());
+        }
+    }
     Ok(pending)
 }
 
 fn confirm(s: &Settings) -> Result<(), String> {
-    let _guard = lock_state(s);
+    let _guard = lock_state(s)?;
     let p = read_pending(s).ok_or("no pending transaction")?;
     if pending_expired(&p) {
         let _ = rollback_locked(s);
@@ -524,7 +694,7 @@ fn confirm(s: &Settings) -> Result<(), String> {
 }
 
 fn rollback(s: &Settings) -> Result<PathBuf, String> {
-    let _guard = lock_state(s);
+    let _guard = lock_state(s)?;
     if read_pending(s).is_none() {
         return Err("no pending transaction; use rollback-latest for explicit snapshot restore".into());
     }
@@ -533,7 +703,7 @@ fn rollback(s: &Settings) -> Result<PathBuf, String> {
 /// Explicit manual restore of the newest snapshot (no pending
 /// required). Never used by watchdog/boot paths.
 fn rollback_latest(s: &Settings) -> Result<PathBuf, String> {
-    let _guard = lock_state(s);
+    let _guard = lock_state(s)?;
     if read_pending(s).is_some() { return rollback_locked(s); }
     let dir = latest_snapshot(s).ok_or("no snapshot")?;
     restore(s, &dir)?;
@@ -575,7 +745,7 @@ fn rollback_locked(s: &Settings) -> Result<PathBuf, String> {
 /// still inside its window is left for the watchdog (caller may
 /// respawn it with the returned token).
 fn boot_recover(s: &Settings) -> Result<Option<String>, String> {
-    let _guard = lock_state(s);
+    let _guard = lock_state(s)?;
     let p = match read_pending(s) {
         Some(p) => p,
         None => return Ok(None),
@@ -596,7 +766,7 @@ fn watchdog<F: FnMut(u64)>(s: &Settings, token: &str, mut wait: F) -> Result<Str
     // Health probe and sleeping happen WITHOUT the state lock; the
     // lock is taken only to re-verify and roll back.
     let rollback_if_still_pending = |s: &Settings| -> Result<Option<PathBuf>, String> {
-        let _guard = lock_state(s);
+        let _guard = lock_state(s)?;
         match read_pending(s) {
             Some(p) if p.token == token => Ok(Some(rollback_locked(s)?)),
             _ => Ok(None),
@@ -1141,10 +1311,13 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
                     Ok(changes) => match apply(s, &changes) {
                         Ok(p) => {
                             spawn_watchdog(&p.token);
+                            let left = uptime_now()
+                                .map(|n| seconds_left(p.deadline_uptime, n))
+                                .unwrap_or(s.timeout_s);
                             (200, "application/json", format!(
                                 "{{\"applied\":true,\"confirm_within_seconds\":{},\
                                  \"snapshot\":\"{}\"}}",
-                                s.timeout_s, esc(&p.snapshot.display().to_string())))
+                                left, esc(&p.snapshot.display().to_string())))
                         }
                         Err(e) => json_err(409, &e),
                     },
@@ -1218,12 +1391,20 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(|x| x.as_str()).unwrap_or("status");
     let result: Result<String, String> = match cmd {
-        "snapshot" => snapshot(&s, args.get(1).map(|x| x.as_str()).unwrap_or("manual"))
-            .map(|d| format!("snapshot {}", d.display())),
+        "snapshot" => {
+            let _guard = lock_state(&s);
+            match _guard {
+                Ok(_g) => snapshot(&s, args.get(1).map(|x| x.as_str()).unwrap_or("manual"))
+                    .map(|d| format!("snapshot {}", d.display())),
+                Err(e) => Err(e),
+            }
+        }
         "apply" => apply(&s, &args[1..]).map(|p| {
             spawn_watchdog(&p.token);
             format!("applied; confirm within {}s (owrt-ctrl confirm) or auto-rollback to {}",
-                s.timeout_s, p.snapshot.display())
+                uptime_now().map(|n| seconds_left(p.deadline_uptime, n))
+                    .unwrap_or(s.timeout_s),
+                p.snapshot.display())
         }),
         "confirm" => confirm(&s).map(|()| "confirmed; change kept".into()),
         "rollback" => rollback(&s).map(|d| format!("rolled back to {}", d.display())),
@@ -1630,6 +1811,97 @@ mod tests {
         assert!(j.contains("\"pending\":null"), "{j}");
         env::remove_var("OWRT_CTRL_PROC_DIR");
         env::remove_var("OWRT_CTRL_DF_CMD");
+        env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
+    }
+    #[test]
+    fn confirm_window_refreshed_after_slow_apply() {
+        let _g = ENV_LOCK.lock().unwrap();
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
+        let (mut s, root) = temp_settings("window");
+        let uptime_file = root.join("uptime");
+        let boot_file = root.join("boot_id");
+        fs::write(&uptime_file, "1000.0 0\n").unwrap();
+        fs::write(&boot_file, "boot-A\n").unwrap();
+        env::set_var("OWRT_CTRL_UPTIME_FILE", &uptime_file);
+        env::set_var("OWRT_CTRL_BOOT_ID_FILE", &boot_file);
+        // Reload "takes" 30s of uptime; window must still be full 60s.
+        let slow = root.join("slow-reload");
+        fs::write(&slow, format!("#!/bin/sh\necho '1030.0 0' > {}\n",
+            uptime_file.display())).unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        s.reload = Some(slow.display().to_string());
+        s.timeout_s = 60;
+        let p = apply(&s, &["network.lan.ipaddr=192.168.2.1".into()]).unwrap();
+        assert_eq!(p.deadline_uptime, 1090.0);
+        assert_eq!(read_pending(&s).unwrap().deadline_uptime, 1090.0);
+        confirm(&s).unwrap();
+        env::remove_var("OWRT_CTRL_UPTIME_FILE");
+        env::remove_var("OWRT_CTRL_BOOT_ID_FILE");
+        env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
+    }
+
+    #[test]
+    fn prune_never_deletes_pending_snapshot() {
+        let (s, _root) = temp_settings("prune");
+        let pending_snap = snapshot(&s, "apply").unwrap();
+        ensure_state_dir(&s).unwrap();
+        write_pending(&s, &Pending {
+            snapshot: pending_snap.clone(),
+            deadline_uptime: 1e12,
+            boot_id: "boot-A".into(),
+            legacy: false,
+            token: "t".into(),
+        }).unwrap();
+        for _ in 0..14 { snapshot(&s, "manual").unwrap(); }
+        assert!(pending_snap.is_dir(), "pending snapshot pruned!");
+        let count = fs::read_dir(s.snapshots_dir()).unwrap().count();
+        assert_eq!(count, 10, "prune keeps 10 total incl. pending");
+    }
+
+    #[test]
+    fn lan_check_degrades_to_uci_when_ip_missing() {
+        let _g = ENV_LOCK.lock().unwrap();
+        env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
+        env::remove_var("OWRT_CTRL_HEALTH_CMD");
+        env::remove_var("OWRT_CTRL_GATEWAY");
+        env::set_var("OWRT_CTRL_DNS_NAME", "");
+        env::set_var("OWRT_CTRL_SERVICES", "");
+        env::set_var("OWRT_CTRL_LAN_ADDR_CMD", "/nonexistent/ip -4 addr show br-lan");
+        let (s, root) = temp_settings("landegrade");
+        let fake_uci = root.join("fake-uci-get");
+        fs::write(&fake_uci,
+            "#!/bin/sh\nif [ \"$2\" = get ]; then echo 192.168.5.1; exit 0; fi\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_uci, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_UCI", &fake_uci);
+        let (ok, why) = health_ok_expected(Some("192.168.5.1"));
+        assert!(ok && why.contains("degraded") && why.contains("unverified"), "{why}");
+        let (ok2, why2) = health_ok_expected(Some("192.168.6.1"));
+        assert!(!ok2 && why2.contains("mismatch"), "{why2}");
+        // ip present but address absent: real failure, no degrade.
+        env::set_var("OWRT_CTRL_LAN_ADDR_CMD", "/bin/echo inet 10.0.0.1/24");
+        let (ok3, why3) = health_ok_expected(Some("192.168.5.1"));
+        assert!(!ok3 && why3.contains("NOT present"), "{why3}");
+        let _ = s;
+        env::remove_var("OWRT_CTRL_DNS_NAME");
+        env::remove_var("OWRT_CTRL_SERVICES");
+        env::remove_var("OWRT_CTRL_LAN_ADDR_CMD");
+        env::remove_var("OWRT_CTRL_UCI");
+    }
+
+    #[test]
+    fn flock_failure_refuses_writes() {
+        let _g = ENV_LOCK.lock().unwrap();
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
+        let (s, _root) = temp_settings("flockfail");
+        ensure_state_dir(&s).unwrap();
+        // .lock as a directory: open-for-write fails deterministically.
+        fs::create_dir_all(s.state_dir.join(".lock")).unwrap();
+        assert!(lock_state(&s).is_err());
+        let err = apply(&s, &["network.lan.ipaddr=192.168.2.1".into()]).unwrap_err();
+        assert!(err.contains("state lock"), "{err}");
+        assert!(read_pending(&s).is_none());
+        assert!(!fs::read_to_string(s.config_dir.join("network")).unwrap()
+            .contains("192.168.2.1"));
         env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
     }
 }
