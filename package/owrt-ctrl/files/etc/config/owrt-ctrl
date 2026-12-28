@@ -1,7 +1,7 @@
 config owrt-ctrl 'main'
 	option enabled '1'
 	option port '8081'
-	# Write token for POST /api/apply|confirm|rollback (X-Owrt-Token header).
+	# Token for write endpoints and /api/system|/api/status (X-Owrt-Token).
 	# Empty = auto-generated random token in /etc/owrt-ctrl/token (0600,
 	# preserved across sysupgrade); read it with: cat /etc/owrt-ctrl/token
 	# Set a value here to pin your own token instead. No spaces.
