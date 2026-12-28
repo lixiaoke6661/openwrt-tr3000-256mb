@@ -1,0 +1,89 @@
+#!/bin/sh
+# Hard assertions for RustRouter stage 3 fix image. Missing artifact = failure.
+# Usage: verify-image.sh IMAGE_DIR [ROOTFS_DIR]
+#   ROOTFS_DIR (build job): staging rootfs; readelf NEEDED of
+#     usr/sbin/owrt-ctrl is checked and recorded to IMAGE_DIR/needed.txt.
+#   ROOTFS_DIR may also be the out/rootfs-check subset copied by the
+#     build job (usr/sbin/owrt-ctrl + etc/init.d/owrt-ctrl +
+#     etc/config/owrt-ctrl, no lib/): image-verify re-runs the same
+#     NEEDED assertions on the real binary instead of trusting
+#     needed.txt alone.
+#   Without ROOTFS_DIR: IMAGE_DIR/needed.txt recorded at build time
+#     is required and cross-checked against the manifest.
+# NEEDED rule: if owrt-ctrl needs libstd-*.so, the rootfs must contain
+# that exact .so AND the manifest must contain libstd-rust, else FAIL.
+# If NEEDED has no libstd (static std, RUST_PREFER_DYNAMIC:=0), PASS.
+set -eu
+DIR="${1:?usage: verify-image.sh IMAGE_DIR [ROOTFS_DIR]}"
+ROOTFS="${2:-}"
+[ -d "$DIR" ] || { echo "FAIL: no image dir $DIR"; exit 1; }
+
+sysupgrade=$(ls "$DIR"/*cudy_tr3000-256mb-v1*sysupgrade*.bin 2>/dev/null | head -n1 || true)
+initramfs=$(ls "$DIR"/*cudy_tr3000-256mb-v1*initramfs*.bin "$DIR"/*cudy_tr3000-256mb-v1*initramfs*.itb 2>/dev/null | head -n1 || true)
+manifest=$(ls "$DIR"/*cudy_tr3000-256mb-v1*.manifest 2>/dev/null | head -n1 || true)
+
+[ -n "$sysupgrade" ] || { echo "FAIL: sysupgrade image missing"; ls -la "$DIR"; exit 1; }
+[ -n "$manifest" ]   || { echo "FAIL: manifest missing"; ls -la "$DIR"; exit 1; }
+[ -n "$initramfs" ] || echo "WARN: initramfs image not found (check branch naming)"
+
+grep -Eq '^owrt-ctrl[[:space:]-]' "$manifest" \
+  || { echo "FAIL: owrt-ctrl not in manifest"; grep -iE 'rust|owrt' "$manifest" || true; exit 1; }
+grep -Eq '^luci[[:space:]-]' "$manifest" \
+  || { echo "FAIL: luci not in manifest"; exit 1; }
+grep -Eq '^luci-ssl-openssl[[:space:]-]' "$manifest" \
+  || { echo "FAIL: luci-ssl-openssl not in manifest"; exit 1; }
+
+# --- NEEDED / libstd hard assertion ---
+needed_file="$DIR/needed.txt"
+if [ -n "$ROOTFS" ]; then
+  bin="$ROOTFS/usr/sbin/owrt-ctrl"
+  [ -x "$bin" ] || { echo "FAIL: $bin missing/not executable in rootfs"; exit 1; }
+  [ -x "$ROOTFS/etc/init.d/owrt-ctrl" ] || { echo "FAIL: etc/init.d/owrt-ctrl missing in rootfs"; exit 1; }
+  [ -f "$ROOTFS/etc/config/owrt-ctrl" ] || { echo "FAIL: etc/config/owrt-ctrl missing in rootfs"; exit 1; }
+  command -v readelf >/dev/null || { echo "FAIL: readelf not available"; exit 1; }
+  readelf -d "$bin" | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p' > "$needed_file"
+  echo "owrt-ctrl NEEDED:"; cat "$needed_file"
+  for lib in $(cat "$needed_file"); do
+    # Map each NEEDED soname to the manifest package that ships it.
+    case "$lib" in
+      libstd-*.so) pkgname=libstd-rust ;;
+      libc.so) pkgname=libc ;;
+      libgcc_s.so.1) pkgname=libgcc1 ;;
+      *) pkgname="" ;;
+    esac
+    if [ -n "$pkgname" ]; then
+      grep -Eq "^$pkgname[[:space:]-]" "$manifest" \
+        || { echo "FAIL: NEEDED $lib but $pkgname not in manifest"; exit 1; }
+      echo "OK NEEDED $lib -> $pkgname in manifest"
+    else
+      echo "WARN: NEEDED $lib has no known manifest package mapping (check manually)"
+    fi
+    # When the full staging rootfs is available, the .so itself must
+    # exist; the rootfs-check subset has no lib/, manifest check
+    # above is the evidence there.
+    if [ -d "$ROOTFS/lib" ] || [ -d "$ROOTFS/usr/lib" ]; then
+      found=$(find "$ROOTFS/lib" "$ROOTFS/usr/lib" -name "$lib" 2>/dev/null | head -n1 || true)
+      [ -n "$found" ] || { echo "FAIL: NEEDED $lib not in rootfs lib/ or usr/lib/"; exit 1; }
+    fi
+  done
+  grep -q '^libstd-' "$needed_file" || echo "OK static libstd: no libstd in NEEDED"
+else
+  [ -f "$needed_file" ] || { echo "FAIL: no rootfs given and $needed_file missing (no NEEDED evidence)"; exit 1; }
+  echo "owrt-ctrl NEEDED (recorded at build):"; cat "$needed_file"
+  if grep -q '^libstd-' "$needed_file"; then
+    grep -Eq '^libstd-rust[[:space:]-]' "$manifest" \
+      || { echo "FAIL: NEEDED has libstd but libstd-rust not in manifest"; exit 1; }
+    echo "OK dynamic libstd consistent with manifest"
+  else
+    echo "OK static libstd: no libstd in NEEDED"
+  fi
+fi
+
+size=$(wc -c < "$sysupgrade")
+limit=$((235520 * 1024))
+[ "$size" -le "$limit" ] || { echo "FAIL: sysupgrade $size > IMAGE_SIZE $limit"; exit 1; }
+
+echo "OK sysupgrade=$sysupgrade size=$size limit=$limit"
+echo "OK manifest=$manifest contains owrt-ctrl, luci, luci-ssl-openssl"
+[ -n "$initramfs" ] && echo "OK initramfs=$initramfs"
+sha256sum "$sysupgrade" "$manifest"
