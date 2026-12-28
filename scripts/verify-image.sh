@@ -1,5 +1,5 @@
 #!/bin/sh
-# Hard assertions for RustRouter stage 3 fix image. Missing artifact = failure.
+# Hard assertions for RustRouter stage 4 image. Missing artifact = failure.
 # Usage: verify-image.sh IMAGE_DIR [ROOTFS_DIR]
 #   ROOTFS_DIR (build job): staging rootfs; readelf NEEDED of
 #     usr/sbin/owrt-ctrl is checked and recorded to IMAGE_DIR/needed.txt.
@@ -24,7 +24,7 @@ manifest=$(ls "$DIR"/*cudy_tr3000-256mb-v1*.manifest 2>/dev/null | head -n1 || t
 
 [ -n "$sysupgrade" ] || { echo "FAIL: sysupgrade image missing"; ls -la "$DIR"; exit 1; }
 [ -n "$manifest" ]   || { echo "FAIL: manifest missing"; ls -la "$DIR"; exit 1; }
-[ -n "$initramfs" ] || echo "WARN: initramfs image not found (check branch naming)"
+[ -n "$initramfs" ] || { echo "FAIL: initramfs image missing"; ls -la "$DIR"; exit 1; }
 
 grep -Eq '^owrt-ctrl[[:space:]-]' "$manifest" \
   || { echo "FAIL: owrt-ctrl not in manifest"; grep -iE 'rust|owrt' "$manifest" || true; exit 1; }
@@ -56,7 +56,7 @@ if [ -n "$ROOTFS" ]; then
         || { echo "FAIL: NEEDED $lib but $pkgname not in manifest"; exit 1; }
       echo "OK NEEDED $lib -> $pkgname in manifest"
     else
-      echo "WARN: NEEDED $lib has no known manifest package mapping (check manually)"
+      echo "FAIL: NEEDED $lib has no known manifest package mapping"; exit 1
     fi
     # When the full staging rootfs is available, the .so itself must
     # exist; the rootfs-check subset has no lib/, manifest check
@@ -70,6 +70,12 @@ if [ -n "$ROOTFS" ]; then
 else
   [ -f "$needed_file" ] || { echo "FAIL: no rootfs given and $needed_file missing (no NEEDED evidence)"; exit 1; }
   echo "owrt-ctrl NEEDED (recorded at build):"; cat "$needed_file"
+  for lib in $(cat "$needed_file"); do
+    case "$lib" in
+      libstd-*.so|libc.so|libgcc_s.so.1) ;;
+      *) echo "FAIL: NEEDED $lib has no known manifest package mapping"; exit 1 ;;
+    esac
+  done
   if grep -q '^libstd-' "$needed_file"; then
     grep -Eq '^libstd-rust[[:space:]-]' "$manifest" \
       || { echo "FAIL: NEEDED has libstd but libstd-rust not in manifest"; exit 1; }
@@ -78,6 +84,26 @@ else
     echo "OK static libstd: no libstd in NEEDED"
   fi
 fi
+
+# --- sha256sums subset: every entry whose file is present in DIR
+# must verify; entries for files not collected are ignored, but the
+# sysupgrade entry itself must be present and verified.
+sums="$DIR/sha256sums"
+[ -f "$sums" ] || { echo "FAIL: sha256sums missing in $DIR"; exit 1; }
+checked=0; sys_checked=0
+while read -r hash file; do
+  [ -n "$hash" ] || continue
+  base=$(basename "${file#\*}")
+  if [ -f "$DIR/$base" ]; then
+    echo "$hash  $DIR/$base" | sha256sum -c - >/dev/null \
+      || { echo "FAIL: sha256 mismatch for $base"; exit 1; }
+    checked=$((checked + 1))
+    [ "$DIR/$base" = "$sysupgrade" ] && sys_checked=1
+    echo "OK sha256 $base"
+  fi
+done < "$sums"
+[ "$checked" -ge 1 ] || { echo "FAIL: sha256sums has no entries for collected files"; exit 1; }
+[ "$sys_checked" = 1 ] || { echo "FAIL: sysupgrade not listed in sha256sums"; exit 1; }
 
 size=$(wc -c < "$sysupgrade")
 limit=$((235520 * 1024))
