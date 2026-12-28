@@ -1,6 +1,8 @@
-name: CI RustRouter TR3000 Stage3
-# RustRouter stage 2 (stage 1 transactional rollback kept + read-only
-# status panel /api/system) pipeline:
+name: CI RustRouter TR3000 Stage3Fix
+# RustRouter stage 3 fix 0.3.1 (stages 1+2+3 kept; review hardening:
+# default-on token auth, monotonic confirm window, rollback delta
+# cleanup, state lock, real second-pass verify, feeds pinned via
+# feeds.conf) pipeline:
 # rust-check -> rust-cross -> openwrt-build -> image-verify -> release(tag)
 # Target: Cudy TR3000 v1 512MB+256MB, profile cudy_tr3000-256mb-v1.
 # Cloud build only. This workflow never flashes a device.
@@ -21,11 +23,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap stage3 tarball if uploaded via web UI
+      - name: Bootstrap stage3fix tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage3.tar.gz ]; then
-            tar xzf rustrouter-stage3.tar.gz --strip-components=1
+          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage3fix.tar.gz ]; then
+            echo "1561bba813a68ef498af1b69b17cf5b57b6f6c3afc2a83c8e51bca9d21bece9f  rustrouter-stage3fix.tar.gz" | sha256sum -c -
+            tar xzf rustrouter-stage3fix.tar.gz --strip-components=1
           fi
           test -f package/owrt-ctrl/Makefile
           test -f rust/Cargo.toml
@@ -39,11 +42,12 @@ jobs:
     container: messense/rust-musl-cross:aarch64-musl
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap stage3 tarball if uploaded via web UI
+      - name: Bootstrap stage3fix tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage3.tar.gz ]; then
-            tar xzf rustrouter-stage3.tar.gz --strip-components=1
+          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage3fix.tar.gz ]; then
+            echo "1561bba813a68ef498af1b69b17cf5b57b6f6c3afc2a83c8e51bca9d21bece9f  rustrouter-stage3fix.tar.gz" | sha256sum -c -
+            tar xzf rustrouter-stage3fix.tar.gz --strip-components=1
           fi
       - name: Cross build aarch64 musl (MT7981)
         run: |
@@ -67,13 +71,15 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap stage3 tarball if uploaded via web UI
+      - name: Bootstrap stage3fix tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage3.tar.gz ]; then
-            tar xzf rustrouter-stage3.tar.gz --strip-components=1
+          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage3fix.tar.gz ]; then
+            echo "1561bba813a68ef498af1b69b17cf5b57b6f6c3afc2a83c8e51bca9d21bece9f  rustrouter-stage3fix.tar.gz" | sha256sum -c -
+            tar xzf rustrouter-stage3fix.tar.gz --strip-components=1
           fi
           test -f package/owrt-ctrl/Makefile
+          test -f feeds.conf
       - name: Free disk + build deps
         run: |
           set -eu
@@ -103,7 +109,16 @@ jobs:
         run: |
           set -eu
           cd immortalwrt
+          # P1-7: feeds pinned via package-root feeds.conf (^<commit>
+          # per feed, contemporary with main tree b84931d). Caveat:
+          # not the feed versions run #19 built with; first full
+          # build with pins is the validation.
+          cp ../feeds.conf feeds.conf
+          cat feeds.conf
           ./scripts/feeds update -a
+          for f in packages luci routing telephony video; do
+            echo "feed $f HEAD: $(git -C "feeds/$f" rev-parse HEAD 2>/dev/null || echo unknown)"
+          done
           ./scripts/feeds install -a
           cp -r ../package/owrt-ctrl package/owrt-ctrl
           test -f package/owrt-ctrl/Makefile
@@ -131,9 +146,13 @@ jobs:
           cp immortalwrt/bin/targets/mediatek/filogic/*cudy_tr3000-256mb-v1* out/
           cp immortalwrt/bin/targets/mediatek/filogic/sha256sums immortalwrt/bin/targets/mediatek/filogic/config.buildinfo immortalwrt/bin/targets/mediatek/filogic/profiles.json out/
           ls -lh out/
-          rootfs=$(find immortalwrt/build_dir -type d -path "*/root-mediatek" | head -n1)
-          [ -n "$rootfs" ] || { echo "FAIL staging rootfs not found"; exit 1; }
+          rootfs=$(find immortalwrt/build_dir -type d -path "*/root-mediatek")
+          [ "$(printf '%s\n' "$rootfs" | grep -c .)" = 1 ] || { echo "FAIL staging rootfs not exactly one: $rootfs"; exit 1; }
           echo "rootfs=$rootfs"
+          mkdir -p out/rootfs-check/usr/sbin out/rootfs-check/etc/init.d out/rootfs-check/etc/config
+          cp "$rootfs/usr/sbin/owrt-ctrl" out/rootfs-check/usr/sbin/owrt-ctrl
+          cp "$rootfs/etc/init.d/owrt-ctrl" out/rootfs-check/etc/init.d/owrt-ctrl
+          cp "$rootfs/etc/config/owrt-ctrl" out/rootfs-check/etc/config/owrt-ctrl
           grep -i "RUST_PREFER_DYNAMIC" out/config.buildinfo || echo "note: CONFIG_RUST_PREFER_DYNAMIC absent in config.buildinfo"
           sh scripts/verify-image.sh out "$rootfs"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -148,11 +167,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap stage3 tarball if uploaded via web UI
+      - name: Bootstrap stage3fix tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f scripts/verify-image.sh ] && [ -f rustrouter-stage3.tar.gz ]; then
-            tar xzf rustrouter-stage3.tar.gz --strip-components=1
+          if [ ! -f scripts/verify-image.sh ] && [ -f rustrouter-stage3fix.tar.gz ]; then
+            echo "1561bba813a68ef498af1b69b17cf5b57b6f6c3afc2a83c8e51bca9d21bece9f  rustrouter-stage3fix.tar.gz" | sha256sum -c -
+            tar xzf rustrouter-stage3fix.tar.gz --strip-components=1
           fi
       - name: Download firmware artifact + re-verify
         env:
@@ -161,7 +181,7 @@ jobs:
           set -eu
           gh run download "${{ github.run_id }}" -n firmware-cudy_tr3000-256mb-v1 -D out
           ls -lh out/
-          sh scripts/verify-image.sh out
+          sh scripts/verify-image.sh out out/rootfs-check
 
   release:
     needs: image-verify
@@ -179,4 +199,4 @@ jobs:
         run: |
           set -eu
           gh run download "${{ github.run_id }}" -n firmware-cudy_tr3000-256mb-v1 -D out
-          gh release create "${{ github.ref_name }}" out/* --title "RustRouter TR3000 stage3 ${{ github.ref_name }}" --notes "Cudy TR3000 256MB v1 (cudy_tr3000-256mb-v1). Verify sha256 + backup Factory before any flash." || gh release upload "${{ github.ref_name }}" out/* --clobber
+          gh release create "${{ github.ref_name }}" out/* --title "RustRouter TR3000 stage3fix ${{ github.ref_name }}" --notes "Cudy TR3000 256MB v1 (cudy_tr3000-256mb-v1). Verify sha256 + backup Factory before any flash." || gh release upload "${{ github.ref_name }}" out/* --clobber
