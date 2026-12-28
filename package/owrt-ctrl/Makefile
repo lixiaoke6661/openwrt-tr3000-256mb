@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# RustRouter stage 3 fix 0.3.1 (stages 1+2+3 kept, review hardening): owrt-ctrl, Rust control plane beside the official
+# OpenWrt/ImmortalWrt base for Cudy TR3000 256MB v1 (512MB+256MB,
+# profile cudy_tr3000-256mb-v1). Kernel/drivers/procd/netifd/hostapd/
+# fw4/dnsmasq/ubus/sysupgrade stay official; Rust only orchestrates via
+# uci/ubus/init.d. Stage 1 = transactional UCI config: snapshot ->
+# apply -> health probe -> 60s confirm window -> auto-rollback.
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=owrt-ctrl
+PKG_VERSION:=0.3.1
+PKG_RELEASE:=1
+PKG_LICENSE:=GPL-2.0-only
+PKG_LICENSE_FILES:=LICENSE
+PKG_BUILD_PARALLEL:=1
+
+include $(INCLUDE_DIR)/package.mk
+# Canonical Rust build support lives in the core tree (include/rust-package.mk);
+# the old packages-feed lang/rust path was removed upstream.
+include $(INCLUDE_DIR)/rust-package.mk
+
+# Force static libstd: upstream default is dynamic (CONFIG_RUST_PREFER_DYNAMIC
+# defaults y, pulling libstd-rust). Per-package override :=0 makes
+# RUST_PKG_DEPENDS drop the libstd-rust dependency and links std statically.
+# Must be set before Package/owrt-ctrl DEPENDS is evaluated below.
+RUST_PREFER_DYNAMIC:=0
+
+define Package/owrt-ctrl
+  SECTION:=utils
+  CATEGORY:=Utilities
+  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 3)
+  URL:=https://github.com/lixiaoke6661/openwrt-tr3000-256mb
+  DEPENDS:=$(RUST_PKG_DEPENDS)
+endef
+
+define Package/owrt-ctrl/description
+  Single std-only Rust daemon beside the official OpenWrt base.
+  Transactional UCI changes with snapshot, health probe and 60s
+  timed auto-rollback; CLI + HTTP API on :8081 under procd.
+  Stage 2 added a read-only status panel (GET /) and GET /api/system.
+  Stage 3 adds controlled writes: POST /api/apply for a whitelist
+  (hostname/lan_ip/ssid) through the same transaction guardrail,
+  Write auth always on: X-Owrt-Token (UCI token or auto-
+  generated /etc/owrt-ctrl/token, preserved across sysupgrade).
+  Stage 3 of RustRouter; does not replace netifd/hostapd/fw4/dnsmasq.
+endef
+
+define Package/owrt-ctrl/conffiles
+/etc/config/owrt-ctrl
+/etc/owrt-ctrl/token
+endef
+
+# Local source tree (package/owrt-ctrl/src = copy of repo rust/).
+# No PKG_SOURCE download: source is in-repo and reviewable.
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/. $(PKG_BUILD_DIR)/
+endef
+
+define Package/owrt-ctrl/install
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/owrt-ctrl $(1)/usr/sbin/owrt-ctrl
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/etc/init.d/owrt-ctrl $(1)/etc/init.d/owrt-ctrl
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) ./files/etc/config/owrt-ctrl $(1)/etc/config/owrt-ctrl
+	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
+	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/owrt-ctrl.json $(1)/usr/share/rpcd/acl.d/owrt-ctrl.json
+endef
+
+$(eval $(call RustBinPackage,owrt-ctrl))
+$(eval $(call BuildPackage,owrt-ctrl))
