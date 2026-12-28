@@ -1,5 +1,5 @@
-name: CI RustRouter TR3000 Stage3Fix
-# RustRouter stage 3 fix 0.3.1 (stages 1+2+3 kept; review hardening:
+name: CI RustRouter TR3000 Stage3Fix2
+# RustRouter stage 3 fix2 0.3.2 (stages 1+2+3 kept; review hardening:
 # default-on token auth, monotonic confirm window, rollback delta
 # cleanup, state lock, real second-pass verify, feeds pinned via
 # feeds.conf) pipeline:
@@ -23,15 +23,17 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap stage3fix tarball if uploaded via web UI
+      - name: Bootstrap stage3fix2 tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage3fix.tar.gz ]; then
-            echo "1561bba813a68ef498af1b69b17cf5b57b6f6c3afc2a83c8e51bca9d21bece9f  rustrouter-stage3fix.tar.gz" | sha256sum -c -
-            tar xzf rustrouter-stage3fix.tar.gz --strip-components=1
+          if [ -f rustrouter-stage3fix2.tar.gz ]; then
+            echo "61d9b8e36ad3c509965cf7cb1089fe9c82c9287b57f2175ace626de6529f7846  rustrouter-stage3fix2.tar.gz" | sha256sum -c -
+            tar xzf rustrouter-stage3fix2.tar.gz --strip-components=1
           fi
           test -f package/owrt-ctrl/Makefile
           test -f rust/Cargo.toml
+      - name: Source copies must match (rust/ vs package src)
+        run: diff -r rust package/owrt-ctrl/src
       - name: cargo test
         run: cd rust && cargo test --locked
 
@@ -42,12 +44,12 @@ jobs:
     container: messense/rust-musl-cross:aarch64-musl
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap stage3fix tarball if uploaded via web UI
+      - name: Bootstrap stage3fix2 tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage3fix.tar.gz ]; then
-            echo "1561bba813a68ef498af1b69b17cf5b57b6f6c3afc2a83c8e51bca9d21bece9f  rustrouter-stage3fix.tar.gz" | sha256sum -c -
-            tar xzf rustrouter-stage3fix.tar.gz --strip-components=1
+          if [ -f rustrouter-stage3fix2.tar.gz ]; then
+            echo "61d9b8e36ad3c509965cf7cb1089fe9c82c9287b57f2175ace626de6529f7846  rustrouter-stage3fix2.tar.gz" | sha256sum -c -
+            tar xzf rustrouter-stage3fix2.tar.gz --strip-components=1
           fi
       - name: Cross build aarch64 musl (MT7981)
         run: |
@@ -71,12 +73,12 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap stage3fix tarball if uploaded via web UI
+      - name: Bootstrap stage3fix2 tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f package/owrt-ctrl/Makefile ] && [ -f rustrouter-stage3fix.tar.gz ]; then
-            echo "1561bba813a68ef498af1b69b17cf5b57b6f6c3afc2a83c8e51bca9d21bece9f  rustrouter-stage3fix.tar.gz" | sha256sum -c -
-            tar xzf rustrouter-stage3fix.tar.gz --strip-components=1
+          if [ -f rustrouter-stage3fix2.tar.gz ]; then
+            echo "61d9b8e36ad3c509965cf7cb1089fe9c82c9287b57f2175ace626de6529f7846  rustrouter-stage3fix2.tar.gz" | sha256sum -c -
+            tar xzf rustrouter-stage3fix2.tar.gz --strip-components=1
           fi
           test -f package/owrt-ctrl/Makefile
           test -f feeds.conf
@@ -167,12 +169,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Bootstrap stage3fix tarball if uploaded via web UI
+      - name: Bootstrap stage3fix2 tarball if uploaded via web UI
         run: |
           set -eu
-          if [ ! -f scripts/verify-image.sh ] && [ -f rustrouter-stage3fix.tar.gz ]; then
-            echo "1561bba813a68ef498af1b69b17cf5b57b6f6c3afc2a83c8e51bca9d21bece9f  rustrouter-stage3fix.tar.gz" | sha256sum -c -
-            tar xzf rustrouter-stage3fix.tar.gz --strip-components=1
+          if [ -f rustrouter-stage3fix2.tar.gz ]; then
+            echo "61d9b8e36ad3c509965cf7cb1089fe9c82c9287b57f2175ace626de6529f7846  rustrouter-stage3fix2.tar.gz" | sha256sum -c -
+            tar xzf rustrouter-stage3fix2.tar.gz --strip-components=1
           fi
       - name: Download firmware artifact + re-verify
         env:
@@ -199,4 +201,4 @@ jobs:
         run: |
           set -eu
           gh run download "${{ github.run_id }}" -n firmware-cudy_tr3000-256mb-v1 -D out
-          gh release create "${{ github.ref_name }}" out/* --title "RustRouter TR3000 stage3fix ${{ github.ref_name }}" --notes "Cudy TR3000 256MB v1 (cudy_tr3000-256mb-v1). Verify sha256 + backup Factory before any flash." || gh release upload "${{ github.ref_name }}" out/* --clobber
+          gh release create "${{ github.ref_name }}" out/* --title "RustRouter TR3000 stage3fix2 ${{ github.ref_name }}" --notes "Cudy TR3000 256MB v1 (cudy_tr3000-256mb-v1). Verify sha256 + backup Factory before any flash." || gh release upload "${{ github.ref_name }}" out/* --clobber
