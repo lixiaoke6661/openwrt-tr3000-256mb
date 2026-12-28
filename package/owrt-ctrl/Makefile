@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# RustRouter stage 3 fix3 0.3.3 (stages 1+2+3 kept, review hardening): owrt-ctrl, Rust control plane beside the official
+# RustRouter stage 4 0.4.0 (stages 1+2+3 kept + upgrade guard): owrt-ctrl, Rust control plane beside the official
 # OpenWrt/ImmortalWrt base for Cudy TR3000 256MB v1 (512MB+256MB,
 # profile cudy_tr3000-256mb-v1). Kernel/drivers/procd/netifd/hostapd/
 # fw4/dnsmasq/ubus/sysupgrade stay official; Rust only orchestrates via
@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=owrt-ctrl
-PKG_VERSION:=0.3.3
+PKG_VERSION:=0.4.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
@@ -28,7 +28,7 @@ RUST_PREFER_DYNAMIC:=0
 define Package/owrt-ctrl
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 3)
+  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 4)
   URL:=https://github.com/lixiaoke6661/openwrt-tr3000-256mb
   DEPENDS:=$(RUST_PKG_DEPENDS)
 endef
@@ -42,7 +42,10 @@ define Package/owrt-ctrl/description
   (hostname/lan_ip/ssid) through the same transaction guardrail,
   Write auth always on: X-Owrt-Token (UCI token or auto-
   generated /etc/owrt-ctrl/token, preserved across sysupgrade).
-  Stage 3 of RustRouter; does not replace netifd/hostapd/fw4/dnsmasq.
+  Stage 4 adds the upgrade guard: sysupgrade only from the fixed
+  /tmp/owrt-upgrade.bin path after size/board/sha256 checks and
+  sysupgrade -T, with pre-upgrade snapshot + config backup.
+  Does not replace netifd/hostapd/fw4/dnsmasq.
 endef
 
 define Package/owrt-ctrl/conffiles
