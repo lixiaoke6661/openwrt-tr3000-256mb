@@ -1,11 +1,11 @@
 #!/bin/sh /etc/rc.common
-# owrt-ctrl stage 3 fix (0.3.1) procd service. Install as /etc/init.d/owrt-ctrl,
+# owrt-ctrl stage 3 fix2 (0.3.2) procd service. Install as /etc/init.d/owrt-ctrl,
 # binary at /usr/sbin/owrt-ctrl. Serves panel + HTTP API on :8081 and, on boot,
 # rolls back any transaction that was pending across a reboot/power loss.
 # Write auth always on: owrt-ctrl.main.token in /etc/config/owrt-ctrl
 # (no spaces) pins the token; empty = auto-generated /etc/owrt-ctrl/token.
 # POST /api/apply|confirm|rollback require the X-Owrt-Token header.
-# Read-only endpoints never require it.
+# /api/system and /api/status also require it; panel + /healthz public.
 
 START=95
 STOP=10
@@ -21,11 +21,15 @@ start_service() {
 		/usr/sbin/owrt-ctrl boot-recover || logger -t owrt-ctrl "boot recovery failed"
 	fi
 
-	local token
+	local enabled port token
+	enabled=$(uci -q get owrt-ctrl.main.enabled)
+	[ "$enabled" = "0" ] && return 0
+	port=$(uci -q get owrt-ctrl.main.port)
+	case "$port" in ''|*[!0-9]*) port=8081;; esac
 	token="$(uci -q get owrt-ctrl.main.token)"
 	procd_open_instance
 	procd_set_param command /usr/sbin/owrt-ctrl serve
-	procd_set_param env OWRT_CTRL_ADDR=0.0.0.0:8081
+	procd_set_param env OWRT_CTRL_ADDR=0.0.0.0:$port
 	[ -n "$token" ] && procd_append_param env "OWRT_CTRL_TOKEN=$token"
 	procd_set_param respawn 3600 5 0
 	procd_set_param stdout 1
