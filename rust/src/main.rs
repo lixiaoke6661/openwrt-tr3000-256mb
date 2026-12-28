@@ -1,4 +1,4 @@
-//! owrt-ctrl stage 3: transactional config engine (stage 1) + status
+//! owrt-ctrl stage 4: transactional config engine (stage 1) + status
 //! panel (stage 2) + controlled writes, beside the official OpenWrt
 //! base (kernel/drivers/procd/netifd/hostapd/fw4/dnsmasq/ubus/
 //! sysupgrade stay untouched). Rust only orchestrates via uci + init.d.
@@ -29,7 +29,11 @@
 //! LAN-IP health check runs with a timeout and degrades to a UCI
 //! check (explicitly noted) when ip/br-lan is unavailable; flock
 //! failure is strict -- write operations refuse instead of silently
-//! losing cross-process protection.
+//! losing cross-process protection. Stage 4 (0.4.0) adds the upgrade
+//! guard: sysupgrade only from the fixed image path, size/board/
+//! optional-sha256 checks, `sysupgrade -T` dry test, refusal while a
+//! config transaction is pending, pre-upgrade snapshot + config
+//! backup + marker, then a detached sysupgrade spawn.
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -54,6 +58,11 @@
 //!                          empty => auto-generated <state_dir>/token
 //!   OWRT_CTRL_UPTIME_FILE  default /proc/uptime (monotonic clock)
 //!   OWRT_CTRL_BOOT_ID_FILE default /proc/sys/kernel/random/boot_id
+//!   OWRT_CTRL_UPGRADE_IMAGE default /tmp/owrt-upgrade.bin (fixed path)
+//!   OWRT_CTRL_SYSUPGRADE   default sysupgrade
+//!   OWRT_CTRL_BOARD_FILE   default /tmp/sysinfo/board_name
+//!   OWRT_CTRL_BOARD        default cudy,tr3000-256mb-v1
+//!   OWRT_CTRL_UPGRADE_SHA256 optional expected image sha256 (hex)
 
 use std::env;
 use std::fs;
@@ -824,8 +833,8 @@ fn status_json(s: &Settings) -> String {
             uptime_now().map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(0)),
         None => "null".to_string(),
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":3,\"healthy\":{},\"health\":\"{}\",\"pending\":{}}}",
-        ok, esc(&why), pending)
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":4,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
+        ok, esc(&why), pending, upgrade_json(s))
 }
 
 // ---------- stage 2: read-only system stats (/proc + df) ----------
@@ -925,12 +934,13 @@ fn system_json(s: &Settings) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"service\":\"owrt-ctrl\",\"stage\":3,\"uptime_seconds\":{},\
+        "{{\"service\":\"owrt-ctrl\",\"stage\":4,\"uptime_seconds\":{},\
          \"loadavg\":{load_json},\
          \"memory\":{{\"total_kb\":{},\"free_kb\":{},\"available_kb\":{}}},\
          \"disk\":{disk_json},\"interfaces\":[{ifaces_json}],\
-         \"healthy\":{ok},\"health\":\"{}\",\"pending\":{pending}}}",
-        jnum(uptime), jnum(mt), jnum(mf), jnum(ma), esc(&why))
+         \"healthy\":{ok},\"health\":\"{}\",\"pending\":{pending},\
+         \"upgrade\":{}}}",
+        jnum(uptime), jnum(mt), jnum(mf), jnum(ma), esc(&why), upgrade_json(s))
 }
 
 // ---------- stage 3: controlled writes (whitelist + token) ----------
@@ -1084,6 +1094,242 @@ fn resolve_token(s: &Settings) -> Result<String, String> {
     }
 }
 
+
+// ---------- stage 4: upgrade guard ----------
+// sysupgrade is only ever invoked on the fixed image path (never a
+// caller-supplied path or shell string), after size/board/sha256
+// checks and a `sysupgrade -T` dry test. A pending config
+// transaction or an existing upgrade marker refuses the upgrade.
+// Before spawning, a config snapshot and `sysupgrade -b` backup are
+// taken and a marker is written; the spawn is detached because
+// sysupgrade stops services (including this one) and reboots.
+const UPGRADE_MIN_BYTES: u64 = 1024 * 1024; // 1 MiB
+const UPGRADE_MAX_BYTES: u64 = 235520 * 1024; // IMAGE_SIZE 235520k
+fn upgrade_image() -> PathBuf {
+    PathBuf::from(env::var("OWRT_CTRL_UPGRADE_IMAGE")
+        .unwrap_or_else(|_| "/tmp/owrt-upgrade.bin".into()))
+}
+fn sysupgrade_bin() -> String {
+    env::var("OWRT_CTRL_SYSUPGRADE").unwrap_or_else(|_| "sysupgrade".into())
+}
+fn upgrade_marker(s: &Settings) -> PathBuf { s.state_dir.join("upgrade.marker") }
+#[derive(Debug, Clone)]
+struct UpgradeInfo { image: PathBuf, size: u64, board: String, sha256: String }
+#[derive(Debug)]
+struct UpgradeStarted { info: UpgradeInfo, snapshot: PathBuf, backup: PathBuf }
+
+fn upgrade_json(s: &Settings) -> String {
+    let image = upgrade_image();
+    let size = fs::metadata(&image).ok().filter(|m| m.is_file()).map(|m| m.len());
+    format!("{{\"image\":\"{}\",\"present\":{},\"size\":{},\"marker\":{}}}",
+        esc(&image.display().to_string()), size.is_some(),
+        jnum(size), upgrade_marker(s).exists())
+}
+
+/// Optional form body for upgrade endpoints: only `sha256=<64 hex>`.
+fn parse_sha_body(body: &str) -> Result<Option<String>, String> {
+    let mut sha = None;
+    for pair in body.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=')
+            .ok_or_else(|| format!("bad form field {pair:?}, want sha256=<hex>"))?;
+        if url_decode(k)? != "sha256" {
+            return Err("unknown key; only sha256 is allowed".into());
+        }
+        if sha.is_some() { return Err("duplicate key sha256".into()); }
+        sha = Some(url_decode(v)?);
+    }
+    Ok(sha)
+}
+fn valid_sha256_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// All pre-flight checks, no state change. Expected sha256 comes
+/// from the caller, else OWRT_CTRL_UPGRADE_SHA256, else unchecked
+/// (the computed digest is still reported).
+fn upgrade_check(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeInfo, String> {
+    let _ = s;
+    let image = upgrade_image();
+    let meta = fs::metadata(&image)
+        .map_err(|e| format!("upgrade image {} not readable: {e}", image.display()))?;
+    if !meta.is_file() {
+        return Err(format!("upgrade image {} is not a regular file", image.display()));
+    }
+    let size = meta.len();
+    if size < UPGRADE_MIN_BYTES {
+        return Err(format!("upgrade image too small: {size} < {UPGRADE_MIN_BYTES} bytes"));
+    }
+    if size > UPGRADE_MAX_BYTES {
+        return Err(format!(
+            "upgrade image too large: {size} > {UPGRADE_MAX_BYTES} bytes (IMAGE_SIZE)"));
+    }
+    let board_file = env::var("OWRT_CTRL_BOARD_FILE")
+        .unwrap_or_else(|_| "/tmp/sysinfo/board_name".into());
+    let board = fs::read_to_string(&board_file)
+        .map_err(|e| format!("board name {board_file} unreadable: {e}"))?
+        .trim().to_string();
+    let expected_board = env::var("OWRT_CTRL_BOARD")
+        .unwrap_or_else(|_| "cudy,tr3000-256mb-v1".into());
+    if board != expected_board {
+        return Err(format!("board mismatch: device is {board:?}, image target {expected_board:?}"));
+    }
+    let digest = sha256_file(&image)?;
+    let expected = expected_sha.map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var("OWRT_CTRL_UPGRADE_SHA256").ok()
+            .map(|v| v.trim().to_string()).filter(|v| !v.is_empty()));
+    if let Some(exp) = expected {
+        if !valid_sha256_hex(&exp) {
+            return Err("expected sha256 must be 64 hex characters".into());
+        }
+        if !digest.eq_ignore_ascii_case(&exp) {
+            return Err(format!("sha256 mismatch: image {digest}, expected {exp}"));
+        }
+    }
+    // Official dry test: validates image metadata/compatibility
+    // without flashing. Timeout-bounded like every external command.
+    let img = image.display().to_string();
+    run_cmd(&sysupgrade_bin(), &["-T", &img])
+        .map_err(|e| format!("sysupgrade -T rejected the image: {e}"))?;
+    Ok(UpgradeInfo { image, size, board, sha256: digest })
+}
+
+fn upgrade(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeStarted, String> {
+    let _guard = lock_state(s)?;
+    if read_pending(s).is_some() {
+        return Err("a config transaction is pending; confirm or rollback before upgrading".into());
+    }
+    if upgrade_marker(s).exists() {
+        return Err("upgrade marker exists; an upgrade was already started (remove /etc/owrt-ctrl/upgrade.marker only if it did not happen)".into());
+    }
+    let info = upgrade_check(s, expected_sha)?;
+    let snap = snapshot(s, "pre-upgrade")?;
+    ensure_state_dir(s)?;
+    let backup = s.state_dir.join(format!("backup-{}.tar.gz", now_epoch()));
+    let backup_arg = backup.display().to_string();
+    run_cmd(&sysupgrade_bin(), &["-b", &backup_arg])
+        .map_err(|e| format!("config backup (sysupgrade -b) failed, upgrade aborted: {e}"))?;
+    match fs::metadata(&backup) {
+        Ok(m) if m.is_file() && m.len() > 0 => {}
+        _ => return Err("config backup missing/empty, upgrade aborted".into()),
+    }
+    let marker_body = format!(
+        "image={}\nsize={}\nboard={}\nsha256={}\nsnapshot={}\nbackup={}\nepoch={}\n",
+        info.image.display(), info.size, info.board, info.sha256,
+        snap.display(), backup.display(), now_epoch());
+    {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true)
+            .mode(0o600).open(upgrade_marker(s))
+            .map_err(|e| format!("write upgrade marker: {e}"))?;
+        f.write_all(marker_body.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    // Detached spawn: sysupgrade stops services and reboots; this
+    // process must not wait on it. Marker stays as the record (and
+    // blocks a second upgrade) until manually cleared after reboot
+    // verification.
+    let img = info.image.display().to_string();
+    Command::new(sysupgrade_bin()).arg(&img)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn sysupgrade failed (marker kept): {e}"))?;
+    Ok(UpgradeStarted { info, snapshot: snap, backup })
+}
+
+// SHA-256 (FIPS 180-4), std-only, streaming over the image file.
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finish_hex())
+}
+struct Sha256 { state: [u32; 8], buf: [u8; 64], buflen: usize, total: u64 }
+const SHA_K: [u32; 64] = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+impl Sha256 {
+    fn new() -> Self {
+        Sha256 { state: [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                         0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19],
+                 buf: [0; 64], buflen: 0, total: 0 }
+    }
+    fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.buflen > 0 {
+            let take = (64 - self.buflen).min(data.len());
+            self.buf[self.buflen..self.buflen + take].copy_from_slice(&data[..take]);
+            self.buflen += take;
+            data = &data[take..];
+            if self.buflen == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buflen = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buflen = data.len();
+        }
+    }
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4*i], block[4*i+1], block[4*i+2], block[4*i+3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) =
+            (self.state[0], self.state[1], self.state[2], self.state[3],
+             self.state[4], self.state[5], self.state[6], self.state[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch)
+                .wrapping_add(SHA_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (i, v) in [a, b, c, d, e, f, g, h].iter().enumerate() {
+            self.state[i] = self.state[i].wrapping_add(*v);
+        }
+    }
+    fn finish_hex(mut self) -> String {
+        let bitlen = self.total.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buflen != 56 { self.update(&[0]); }
+        // Append length without counting it in total.
+        let len_bytes = bitlen.to_be_bytes();
+        self.buf[56..64].copy_from_slice(&len_bytes);
+        let block = self.buf;
+        self.compress(&block);
+        self.state.iter().map(|v| format!("{v:08x}")).collect()
+    }
+}
+
 // Embedded panel: stage 2 status (GET /api/system every 3 seconds)
 // plus the stage 3 settings form. The form only POSTs whitelisted
 // fields to /api/apply; confirm/rollback buttons call the existing
@@ -1092,7 +1338,7 @@ fn resolve_token(s: &Settings) -> Result<String, String> {
 const PANEL_HTML: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>owrt-ctrl 状态面板（阶段3）</title>
+<title>owrt-ctrl 状态面板（阶段4）</title>
 <style>body{font-family:system-ui,sans-serif;margin:16px;background:#111;color:#eee}
 .card{background:#1d1d1d;border:1px solid #333;border-radius:10px;padding:12px 16px;margin:10px 0}
 h1{font-size:20px}.k{color:#9aa}.warn{color:#ffb020}.bad{color:#ff5555}.ok{color:#4caf50}
@@ -1101,7 +1347,7 @@ label{display:block;margin:8px 0 2px;color:#9aa}
 input{background:#111;color:#eee;border:1px solid #444;border-radius:6px;padding:8px;width:100%;box-sizing:border-box}
 button{background:#2e7d32;color:#fff;border:0;border-radius:6px;padding:9px 18px;margin:10px 8px 2px 0;cursor:pointer}
 button.danger{background:#b71c1c}button:disabled{background:#444;cursor:default}</style></head>
-<body><h1>owrt-ctrl 状态面板（阶段3 · 受控写）</h1>
+<body><h1>owrt-ctrl 状态面板（阶段4 · 受控写 + 升级守卫）</h1>
 <div class="card" id="main">加载中…</div>
 <div class="card"><b>网络接口流量</b><div id="ifaces">加载中…</div></div>
 <div class="card"><b>设置（只填要改的项）</b>
@@ -1120,6 +1366,16 @@ button.danger{background:#b71c1c}button:disabled{background:#444;cursor:default}
 <button id="btn_rollback" class="danger">立即回滚</button>
 </div>
 <p id="msg"></p>
+</div>
+<div class="card"><b>固件升级（守卫）</b>
+<p class="k">先把固件传到路由器固定路径：scp 固件.bin root@路由器:/tmp/owrt-upgrade.bin<br>
+升级前自动校验大小/机型/可选 sha256 并跑 sysupgrade -T 测试，再快照+备份配置；有待确认事务时拒绝升级。</p>
+<p id="upgrade_info">升级文件：读取中…</p>
+<label>期望 sha256（可选，64 位十六进制）</label>
+<input id="f_sha256" maxlength="64" placeholder="可留空">
+<button id="btn_upgrade_check">检查固件</button>
+<button id="btn_upgrade" class="danger">开始升级（会重启）</button>
+<p id="upgrade_msg"></p>
 </div>
 <p class="k">每 3 秒自动刷新。所有修改走事务护栏：先快照、健康探测，60 秒内不确认自动回滚。</p>
 <script>
@@ -1158,6 +1414,23 @@ $("btn_confirm").onclick=async()=>{
  try{await post("/api/confirm");$("msg").innerHTML="<span class='ok'>已确认保留</span>";tick();}
  catch(e){$("msg").innerHTML="<span class='bad'>确认失败："+e.message+"</span>";}
 };
+function shaBody(){
+ const v=$("f_sha256").value.trim();
+ return v?("sha256="+encodeURIComponent(v)):"";
+}
+$("btn_upgrade_check").onclick=async()=>{
+ try{
+  const d=await post("/api/upgrade-check",shaBody());
+  $("upgrade_msg").innerHTML="<span class='ok'>检查通过："+d.size+" 字节，机型 "+d.board+"，sha256 "+d.sha256+"</span>";
+ }catch(e){$("upgrade_msg").innerHTML="<span class='bad'>检查失败："+e.message+"</span>";}
+};
+$("btn_upgrade").onclick=async()=>{
+ if(!confirm("确认升级？路由器将重启，升级前会自动快照并备份配置。"))return;
+ try{
+  const d=await post("/api/upgrade",shaBody());
+  $("upgrade_msg").innerHTML="<span class='warn'>升级已启动，备份："+d.backup+"，等待重启…</span>";
+ }catch(e){$("upgrade_msg").innerHTML="<span class='bad'>升级被拒绝："+e.message+"</span>";}
+};
 $("btn_rollback").onclick=async()=>{
  try{await post("/api/rollback");$("msg").innerHTML="<span class='ok'>已回滚</span>";tick();}
  catch(e){$("msg").innerHTML="<span class='bad'>回滚失败："+e.message+"</span>";}
@@ -1178,6 +1451,9 @@ async function tick(){
   $("pending_box").style.display=d.pending?"block":"none";
   if(d.pending)$("pending_text").textContent="待确认："+d.pending.seconds_left+" 秒后自动回滚，确认无误请点确认保留";
   $("btn_apply").disabled=!!d.pending;
+  const u=d.upgrade||{};
+  $("upgrade_info").textContent="升级文件 "+(u.image||"/tmp/owrt-upgrade.bin")+"："+(u.present?(u.size+" 字节"):"未上传")+(u.marker?"（已有升级标记，拒绝重复升级）":"");
+  $("btn_upgrade").disabled=!!d.pending||!u.present||!!u.marker;
   let t="<table><tr><th>接口</th><th>接收</th><th>发送</th></tr>";
   for(const i of (d.interfaces||[])) t+="<tr><td>"+i.name+"</td><td>"+fmtB(i.rx_bytes)+"</td><td>"+fmtB(i.tx_bytes)+"</td></tr>";
   $("ifaces").innerHTML=t+"</table>";
@@ -1334,6 +1610,33 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
                 }
             }
         }
+        ("POST", "/api/upgrade-check") => {
+            if let Some(err) = write_gate(s) {
+                err
+            } else {
+                match parse_sha_body(&body).and_then(|sha| upgrade_check(s, sha.as_deref())) {
+                    Ok(info) => (200, "application/json", format!(
+                        "{{\"ok\":true,\"image\":\"{}\",\"size\":{},\"board\":\"{}\",\"sha256\":\"{}\"}}",
+                        esc(&info.image.display().to_string()), info.size,
+                        esc(&info.board), info.sha256)),
+                    Err(e) => json_err(409, &e),
+                }
+            }
+        }
+        ("POST", "/api/upgrade") => {
+            if let Some(err) = write_gate(s) {
+                err
+            } else {
+                match parse_sha_body(&body).and_then(|sha| upgrade(s, sha.as_deref())) {
+                    Ok(r) => (200, "application/json", format!(
+                        "{{\"upgrading\":true,\"image\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"snapshot\":\"{}\",\"backup\":\"{}\"}}",
+                        esc(&r.info.image.display().to_string()), r.info.size,
+                        r.info.sha256, esc(&r.snapshot.display().to_string()),
+                        esc(&r.backup.display().to_string()))),
+                    Err(e) => json_err(409, &e),
+                }
+            }
+        }
         ("POST", "/api/rollback") => {
             if let Some(err) = write_gate(s) {
                 err
@@ -1420,12 +1723,30 @@ fn main() {
             }
             None => "no pending transaction (or rolled back)".into(),
         }),
+        "upgrade-check" => {
+            let sha = args.get(1).map(|x| x.as_str());
+            upgrade_check(&s, sha).map(|i| format!(
+                "upgrade check ok: {} {} bytes board={} sha256={}",
+                i.image.display(), i.size, i.board, i.sha256))
+        }
+        "upgrade" => {
+            if !args[1..].iter().any(|a| a == "--yes") {
+                Err("upgrade needs --yes (run upgrade-check first)".into())
+            } else {
+                let sha = args[1..].iter().find(|a| a.as_str() != "--yes")
+                    .map(|x| x.as_str());
+                upgrade(&s, sha).map(|r| format!(
+                    "upgrade started: {} ({} bytes, sha256={}); snapshot={} backup={}",
+                    r.info.image.display(), r.info.size, r.info.sha256,
+                    r.snapshot.display(), r.backup.display()))
+            }
+        }
         "watchdog" => {
             let token = args.get(1).cloned().unwrap_or_default();
             watchdog(&s, &token, |secs| thread::sleep(Duration::from_secs(secs.max(1))))
         }
         other => Err(format!(
-            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|rollback-latest|status|system|serve|boot-recover]")),
+            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|rollback-latest|status|system|serve|boot-recover|upgrade-check [sha256]|upgrade --yes [sha256]]")),
     };
     match result {
         Ok(msg) => { if !msg.is_empty() { println!("{msg}"); } }
@@ -1802,7 +2123,7 @@ mod tests {
         let (s, _root) = temp_settings("sysjson");
         let j = system_json(&s);
         // Unreadable /proc + failing df => nulls, still valid shape.
-        assert!(j.contains("\"stage\":3"), "{j}");
+        assert!(j.contains("\"stage\":4"), "{j}");
         assert!(j.contains("\"uptime_seconds\":null"), "{j}");
         assert!(j.contains("\"loadavg\":null"), "{j}");
         assert!(j.contains("\"total_kb\":null"), "{j}");
@@ -1903,5 +2224,108 @@ mod tests {
         assert!(!fs::read_to_string(s.config_dir.join("network")).unwrap()
             .contains("192.168.2.1"));
         env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
+    }
+
+    // ---- stage 4 upgrade guard ----
+    fn fake_upgrade_env(root: &Path, image_bytes: usize, sysupgrade_script: &str) {
+        let image = root.join("owrt-upgrade.bin");
+        fs::write(&image, vec![0xA5u8; image_bytes]).unwrap();
+        let board = root.join("board_name");
+        fs::write(&board, "cudy,tr3000-256mb-v1\n").unwrap();
+        let fake = root.join("fake-sysupgrade");
+        fs::write(&fake, sysupgrade_script).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_UPGRADE_IMAGE", &image);
+        env::set_var("OWRT_CTRL_BOARD_FILE", &board);
+        env::set_var("OWRT_CTRL_SYSUPGRADE", &fake);
+        env::remove_var("OWRT_CTRL_UPGRADE_SHA256");
+        env::remove_var("OWRT_CTRL_BOARD");
+    }
+    fn clear_upgrade_env() {
+        for k in ["OWRT_CTRL_UPGRADE_IMAGE", "OWRT_CTRL_BOARD_FILE",
+                  "OWRT_CTRL_SYSUPGRADE", "OWRT_CTRL_UPGRADE_SHA256"] {
+            env::remove_var(k);
+        }
+    }
+    #[test]
+    fn sha256_known_vectors() {
+        let mut h = Sha256::new();
+        h.update(b"abc");
+        assert_eq!(h.finish_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let mut h = Sha256::new();
+        for _ in 0..1000 { h.update(&[b'a'; 1000]); }
+        assert_eq!(h.finish_hex(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
+    #[test]
+    fn upgrade_check_rejects_small_and_bad_sha_and_sysupgrade_t() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = temp_settings("upgcheck");
+        // Too small (<1MiB).
+        fake_upgrade_env(&root, 1024, "#!/bin/sh\nexit 0\n");
+        assert!(upgrade_check(&s, None).unwrap_err().contains("too small"));
+        // Right size, wrong expected sha.
+        fake_upgrade_env(&root, 1024 * 1024, "#!/bin/sh\nexit 0\n");
+        let bad = "0".repeat(64);
+        assert!(upgrade_check(&s, Some(&bad)).unwrap_err().contains("sha256 mismatch"));
+        // sysupgrade -T rejects.
+        fake_upgrade_env(&root, 1024 * 1024,
+            "#!/bin/sh\nif [ \"$1\" = -T ]; then exit 1; fi\nexit 0\n");
+        assert!(upgrade_check(&s, None).unwrap_err().contains("sysupgrade -T"));
+        // Board mismatch.
+        fake_upgrade_env(&root, 1024 * 1024, "#!/bin/sh\nexit 0\n");
+        fs::write(root.join("board_name"), "other,board\n").unwrap();
+        assert!(upgrade_check(&s, None).unwrap_err().contains("board mismatch"));
+        clear_upgrade_env();
+    }
+    #[test]
+    fn upgrade_refused_while_pending() {
+        let _g = ENV_LOCK.lock().unwrap();
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
+        let (s, root) = temp_settings("upgpending");
+        fake_upgrade_env(&root, 1024 * 1024, "#!/bin/sh\nexit 0\n");
+        apply(&s, &["network.lan.ipaddr=192.168.2.1".into()]).unwrap();
+        let err = upgrade(&s, None).unwrap_err();
+        assert!(err.contains("pending"), "{err}");
+        assert!(!upgrade_marker(&s).exists());
+        rollback(&s).unwrap();
+        env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
+        clear_upgrade_env();
+    }
+    #[test]
+    fn upgrade_backup_marker_and_spawn() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = temp_settings("upgok");
+        let log = root.join("sysupgrade.log");
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> {log}\n\
+             if [ \"$1\" = -b ]; then echo backup-data > \"$2\"; fi\nexit 0\n",
+            log = log.display());
+        fake_upgrade_env(&root, 1024 * 1024, &script);
+        let info = upgrade_check(&s, None).unwrap();
+        assert_eq!(info.size, 1024 * 1024);
+        let r = upgrade(&s, Some(&info.sha256)).unwrap();
+        assert!(r.backup.is_file() && fs::metadata(&r.backup).unwrap().len() > 0);
+        assert!(r.snapshot.join("MANIFEST").is_file());
+        assert!(upgrade_marker(&s).is_file());
+        // Detached spawn: poll the fake's log for the flash call.
+        let mut logged = String::new();
+        for _ in 0..50 {
+            logged = fs::read_to_string(&log).unwrap_or_default();
+            if logged.lines().any(|l| l.ends_with("owrt-upgrade.bin")
+                && !l.starts_with("-T")) { break; }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(logged.contains("-T "), "{logged}");
+        assert!(logged.contains("-b "), "{logged}");
+        assert!(logged.lines().any(|l| l.ends_with("owrt-upgrade.bin")
+            && !l.starts_with('-')), "{logged}");
+        // Second upgrade refused by marker.
+        assert!(upgrade(&s, None).unwrap_err().contains("marker"));
+        assert!(status_json(&s).contains("\"upgrade\""));
+        assert!(parse_sha_body("sha256=abc").unwrap().is_some());
+        assert!(parse_sha_body("path=/etc/passwd").is_err());
+        clear_upgrade_env();
     }
 }
