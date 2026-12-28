@@ -14,12 +14,15 @@
 //! server before any transaction starts; unknown keys or invalid
 //! values are rejected with no pending transaction created. Every
 //! accepted write goes through the stage 1 transaction above, never
-//! around it. Stage 3 fix (0.3.1, review hardening): write auth is
+//! around it. Stage 3 fix2 (0.3.2, second review hardening): write auth is
 //! ON by default -- OWRT_CTRL_TOKEN / UCI option token wins, else a
 //! random token is generated once into <state_dir>/token (0600) and
 //! write endpoints (/api/apply, /api/confirm, /api/rollback) always
 //! require a matching X-Owrt-Token header (401) plus same-origin
-//! Origin when present (403); read-only endpoints never require it.
+//! Origin when present (403); /api/system and /api/status also
+//! require the token (panel HTML and /healthz stay public).
+//! Cross-process flock serializes CLI/serve/watchdog; pending
+//! intent is written before any UCI change.
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -53,7 +56,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::os::unix::io::AsRawFd;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -63,7 +67,7 @@ struct Settings {
     config_dir: PathBuf,
     state_dir: PathBuf,
     uci: String,
-    reload: String,
+    reload: Option<String>,
     timeout_s: u64,
     configs: Vec<String>,
     token: Option<String>,
@@ -75,7 +79,7 @@ impl Settings {
             config_dir: PathBuf::from(get("OWRT_CTRL_CONFIG_DIR", "/etc/config")),
             state_dir: PathBuf::from(get("OWRT_CTRL_STATE_DIR", "/etc/owrt-ctrl")),
             uci: get("OWRT_CTRL_UCI", "uci"),
-            reload: get("OWRT_CTRL_RELOAD", "/etc/init.d/network reload"),
+            reload: env::var("OWRT_CTRL_RELOAD").ok(),
             timeout_s: get("OWRT_CTRL_CONFIRM_TIMEOUT", "60").parse().unwrap_or(60),
             configs: get("OWRT_CTRL_CONFIGS", "network,wireless,firewall,dhcp,system")
                 .split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
@@ -91,31 +95,54 @@ fn now_epoch() -> u64 {
 }
 fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n") }
 
-// Single lock for every transaction state change (apply / confirm /
-// rollback / watchdog rollback / boot recovery) so confirm and the
-// timeout rollback can never race. Poison-tolerant: a panicked
-// holder must not wedge the guardrail.
+// Cross-process lock: in-process Mutex plus flock(2) on
+// <state_dir>/.lock, so CLI, serve and the watchdog child serialize
+// against each other. Poison-tolerant; flock releases on close.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
-fn lock_state() -> MutexGuard<'static, ()> {
-    STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
+struct StateGuard { _mutex: MutexGuard<'static, ()>, _file: Option<fs::File> }
+fn ensure_state_dir(s: &Settings) -> Result<(), String> {
+    fs::create_dir_all(&s.state_dir).map_err(|e| e.to_string())?;
+    // Snapshots may contain WiFi passwords: owner-only.
+    let _ = fs::set_permissions(&s.state_dir, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+fn lock_state(s: &Settings) -> StateGuard {
+    let mutex = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = ensure_state_dir(s).ok().and_then(|()| {
+        fs::OpenOptions::new().create(true).write(true)
+            .mode(0o600).open(s.state_dir.join(".lock")).ok()
+    });
+    if let Some(f) = &file {
+        // LOCK_EX=2; blocking. Failure is non-fatal (mutex still held).
+        unsafe { flock(f.as_raw_fd(), 2); }
+    }
+    StateGuard { _mutex: mutex, _file: file }
 }
 
-/// Monotonic seconds since boot (/proc/uptime first field).
-/// OWRT_CTRL_UPTIME_FILE overrides the path (tests / simulation).
-fn uptime_now() -> f64 {
+/// Monotonic seconds since boot; None = unreadable (fail-safe:
+/// callers treat pending as expired, never as never-expiring).
+fn uptime_now() -> Option<f64> {
     let path = env::var("OWRT_CTRL_UPTIME_FILE")
         .unwrap_or_else(|_| "/proc/uptime".into());
-    fs::read_to_string(path).ok()
-        .and_then(|t| parse_uptime(&t)).unwrap_or(0.0)
+    fs::read_to_string(path).ok().and_then(|t| parse_uptime(&t))
 }
-fn boot_id() -> String {
+fn boot_id() -> Option<String> {
     let path = env::var("OWRT_CTRL_BOOT_ID_FILE")
         .unwrap_or_else(|_| "/proc/sys/kernel/random/boot_id".into());
-    fs::read_to_string(path).map(|t| t.trim().to_string()).unwrap_or_default()
+    fs::read_to_string(path).ok()
+        .map(|t| t.trim().to_string()).filter(|v| !v.is_empty())
 }
 fn seconds_left(deadline_uptime: f64, now_uptime: f64) -> u64 {
     let left = deadline_uptime - now_uptime;
     if left <= 0.0 { 0 } else { left.ceil() as u64 }
+}
+fn pending_expired(p: &Pending) -> bool {
+    if p.legacy { return true; }
+    match (uptime_now(), boot_id()) {
+        (Some(now), Some(boot)) => boot != p.boot_id || now >= p.deadline_uptime,
+        _ => true, // clock/boot unreadable: fail safe, roll back
+    }
 }
 
 // ---------- snapshot / restore ----------
@@ -139,6 +166,7 @@ fn snapshot(s: &Settings, label: &str) -> Result<PathBuf, String> {
         }
     }
     fs::write(dir.join("MANIFEST"), manifest).map_err(|e| e.to_string())?;
+    prune_snapshots(s, 10);
     Ok(dir)
 }
 
@@ -184,6 +212,17 @@ fn restore(s: &Settings, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn prune_snapshots(s: &Settings, keep: usize) {
+    if let Ok(rd) = fs::read_dir(s.snapshots_dir()) {
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path())
+            .filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        while dirs.len() > keep {
+            let old = dirs.remove(0);
+            let _ = fs::remove_dir_all(old);
+        }
+    }
+}
 fn latest_snapshot(s: &Settings) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(s.snapshots_dir()).ok()?
         .flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -192,15 +231,71 @@ fn latest_snapshot(s: &Settings) -> Option<PathBuf> {
 }
 
 // ---------- external commands ----------
+fn cmd_timeout() -> Duration {
+    Duration::from_secs(env::var("OWRT_CTRL_CMD_TIMEOUT")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(10))
+}
 fn run_cmd(prog: &str, args: &[&str]) -> Result<(), String> {
-    let st = Command::new(prog).args(args).status()
-        .map_err(|e| format!("run {prog}: {e}"))?;
-    if st.success() { Ok(()) } else { Err(format!("{prog} {} exit {st}", args.join(" "))) }
+    run_cmd_timeout(prog, args, cmd_timeout())
+}
+fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<(), String> {
+    let mut child = Command::new(prog).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|e| format!("run {prog}: {e}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                return if st.success() { Ok(()) }
+                    else { Err(format!("{prog} {} exit {st}", args.join(" "))) };
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{prog} timed out after {}s", timeout.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("run {prog}: {e}")),
+        }
+    }
+}
+fn run_shell(cmd: &str) -> Result<(), String> {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    if parts.is_empty() { return Ok(()); }
+    run_cmd(parts[0], &parts[1..])
+}
+/// Reload only services for touched configs. OWRT_CTRL_RELOAD (all)
+/// or OWRT_CTRL_RELOAD_<CONFIG> (per config) override the defaults;
+/// an empty override means no reload.
+fn reload_for(s: &Settings, touched: &[String]) -> Result<(), String> {
+    if let Some(all) = &s.reload { return run_shell(all); }
+    let mut done: Vec<String> = Vec::new();
+    for cfg in touched {
+        let key = format!("OWRT_CTRL_RELOAD_{}", cfg.to_ascii_uppercase());
+        let cmd = match env::var(&key).or_else(|_| {
+            if matches!(cfg.as_str(), "dhcp" | "firewall") {
+                env::var("OWRT_CTRL_RELOAD_NETWORK")
+            } else { Err(env::VarError::NotPresent) }
+        }) {
+            Ok(v) => v,
+            Err(_) => match cfg.as_str() {
+                "network" | "dhcp" | "firewall" => "/etc/init.d/network reload".into(),
+                "wireless" => "/sbin/wifi reload".into(),
+                "system" => "/etc/init.d/system reload".into(),
+                _ => continue,
+            },
+        };
+        if !cmd.trim().is_empty() && !done.contains(&cmd) {
+            done.push(cmd.clone());
+            run_shell(&cmd)?;
+        }
+    }
+    Ok(())
 }
 fn reload_services(s: &Settings) -> Result<(), String> {
-    if s.reload.trim().is_empty() { return Ok(()); }
-    let parts: Vec<&str> = s.reload.split_whitespace().collect();
-    run_cmd(parts[0], &parts[1..])
+    reload_for(s, &s.configs.clone())
 }
 
 // ---------- health probe ----------
@@ -218,7 +313,8 @@ fn service_alive(name: &str) -> bool {
     false
 }
 
-fn health_ok() -> (bool, String) {
+fn health_ok() -> (bool, String) { health_ok_expected(None) }
+fn health_ok_expected(expected_lan_ip: Option<&str>) -> (bool, String) {
     if let Ok(sim) = env::var("OWRT_CTRL_HEALTH_SIMULATE") {
         return match sim.as_str() {
             "ok" => (true, "simulated ok".into()),
@@ -250,15 +346,17 @@ fn health_ok() -> (bool, String) {
     }
     let dns = env::var("OWRT_CTRL_DNS_NAME").unwrap_or_else(|_| "openwrt.org".into());
     if !dns.trim().is_empty() {
-        match format!("{}:80", dns.trim()).to_socket_addrs() {
-            Ok(mut it) => {
-                if it.next().is_none() {
-                    signals.push((false, "dns empty answer".into()));
-                } else {
-                    signals.push((true, "dns ok".into()));
-                }
-            }
-            Err(e) => signals.push((false, format!("dns failed: {e}"))),
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = format!("{}:80", dns.trim());
+        thread::spawn(move || {
+            let _ = tx.send(target.to_socket_addrs()
+                .map(|mut it| it.next().is_some()));
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(true)) => signals.push((true, "dns ok".into())),
+            Ok(Ok(false)) => signals.push((false, "dns empty answer".into())),
+            Ok(Err(e)) => signals.push((false, format!("dns failed: {e}"))),
+            Err(_) => signals.push((false, "dns timed out".into())),
         }
     }
     let services = env::var("OWRT_CTRL_SERVICES").unwrap_or_else(|_| "netifd".into());
@@ -273,12 +371,38 @@ fn health_ok() -> (bool, String) {
             signals.push((false, format!("service {} not running", dead.join(","))));
         }
     }
-    if signals.is_empty() {
+    // Necessary conditions: configured services must be alive, and
+    // (when an expected LAN IP is known) the LAN interface must
+    // actually carry it. Gateway/DNS remain soft signals.
+    let mut notes: Vec<String> = signals.iter().map(|(_, n)| n.clone()).collect();
+    let mut necessary_ok = true;
+    for (ok, note) in &signals {
+        if note.contains("not running") && !ok { necessary_ok = false; }
+    }
+    if let Some(ip) = expected_lan_ip {
+        if env::var("OWRT_CTRL_SKIP_LAN_CHECK").as_deref() != Ok("1") {
+            let iface = env::var("OWRT_CTRL_LAN_IFACE")
+                .unwrap_or_else(|_| "br-lan".into());
+            let cmd = env::var("OWRT_CTRL_LAN_ADDR_CMD")
+                .unwrap_or_else(|_| format!("ip -4 addr show {iface}"));
+            let parts: Vec<&str> = cmd.split_whitespace().collect();
+            let out = if parts.is_empty() { None } else {
+                Command::new(parts[0]).args(&parts[1..]).output().ok()
+            };
+            let has = out.as_ref().map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                    .any(|tok| tok == ip)
+            }).unwrap_or(false);
+            if has { notes.push(format!("lan {ip} present")); }
+            else { necessary_ok = false; notes.push(format!("lan {ip} NOT present")); }
+        }
+    }
+    if signals.is_empty() && expected_lan_ip.is_none() {
         return (true, "no probes configured".into());
     }
-    let notes = signals.iter().map(|(_, n)| n.as_str())
-        .collect::<Vec<_>>().join(", ");
-    (signals.iter().any(|(ok, _)| *ok), notes)
+    let soft_ok = signals.is_empty() || signals.iter().any(|(ok, _)| *ok);
+    (necessary_ok && soft_ok, notes.join(", "))
 }
 
 // ---------- transaction engine ----------
@@ -294,14 +418,20 @@ struct Pending {
     token: String,
 }
 fn write_pending(s: &Settings, p: &Pending) -> Result<(), String> {
-    fs::create_dir_all(&s.state_dir).map_err(|e| e.to_string())?;
+    ensure_state_dir(s)?;
     let body = format!(
         "snapshot={}\ndeadline_uptime={}\nboot_id={}\ntoken={}\n",
         p.snapshot.display(), p.deadline_uptime, p.boot_id, p.token);
-    // Write-then-rename so a crash mid-write cannot leave a torn file.
-    let tmp = s.state_dir.join("pending.tmp");
-    fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, s.pending_file()).map_err(|e| e.to_string())
+    let tmp = s.state_dir.join(format!("pending.tmp-{}", std::process::id()));
+    {
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true)
+            .mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, s.pending_file()).map_err(|e| e.to_string())?;
+    if let Ok(d) = fs::File::open(&s.state_dir) { let _ = d.sync_all(); }
+    Ok(())
 }
 fn read_pending(s: &Settings) -> Option<Pending> {
     let text = fs::read_to_string(s.pending_file()).ok()?;
@@ -334,7 +464,7 @@ fn read_pending(s: &Settings) -> Option<Pending> {
 /// Apply `key=value` UCI changes transactionally.
 /// Returns the pending transaction the caller must confirm in time.
 fn apply(s: &Settings, changes: &[String]) -> Result<Pending, String> {
-    let _guard = lock_state();
+    let _guard = lock_state(s);
     apply_locked(s, changes)
 }
 fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
@@ -342,62 +472,84 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
     if read_pending(s).is_some() {
         return Err("a transaction is already pending; confirm or rollback first".into());
     }
+    // Fail safe before touching anything if the monotonic clock or
+    // boot id is unreadable: no window can be enforced.
+    let now = uptime_now().ok_or("uptime unreadable; refusing to apply")?;
+    let boot = boot_id().ok_or("boot_id unreadable; refusing to apply")?;
     let snap = snapshot(s, "apply")?;
+    let pending = Pending {
+        snapshot: snap,
+        deadline_uptime: now + s.timeout_s as f64,
+        boot_id: boot,
+        legacy: false,
+        token: format!("{}-{}", now_epoch(), std::process::id()),
+    };
+    // Intent first: pending on disk BEFORE any UCI change, so power
+    // loss mid-apply still rolls back at boot.
+    write_pending(s, &pending)?;
     let mut touched: Vec<String> = Vec::new();
+    let mut expected_lan_ip: Option<String> = None;
     let mut do_apply = || -> Result<(), String> {
         for ch in changes {
-            let (key, _val) = ch.split_once('=')
+            let (key, val) = ch.split_once('=')
                 .ok_or_else(|| format!("bad change {ch:?}, want key=value"))?;
+            if key == "network.lan.ipaddr" { expected_lan_ip = Some(val.to_string()); }
             run_cmd(&s.uci, &["set", ch])?;
             let cfg = key.split('.').next().unwrap_or("").to_string();
             if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
         }
         for cfg in &touched { run_cmd(&s.uci, &["commit", cfg])?; }
-        reload_services(s)
+        reload_for(s, &touched)
     };
     if let Err(e) = do_apply() {
-        let _ = restore(s, &snap);
-        let _ = reload_services(s);
+        let _ = rollback_locked(s);
         return Err(format!("apply failed, rolled back: {e}"));
     }
-    let (ok, why) = health_ok();
+    let (ok, why) = health_ok_expected(expected_lan_ip.as_deref());
     if !ok {
-        let _ = restore(s, &snap);
-        let _ = reload_services(s);
+        let _ = rollback_locked(s);
         return Err(format!("health probe failed after apply ({why}), rolled back"));
     }
-    let pending = Pending {
-        snapshot: snap,
-        deadline_uptime: uptime_now() + s.timeout_s as f64,
-        boot_id: boot_id(),
-        legacy: false,
-        token: format!("{}-{}", now_epoch(), std::process::id()),
-    };
-    write_pending(s, &pending)?;
     Ok(pending)
 }
 
 fn confirm(s: &Settings) -> Result<(), String> {
-    let _guard = lock_state();
-    if read_pending(s).is_none() { return Err("no pending transaction".into()); }
+    let _guard = lock_state(s);
+    let p = read_pending(s).ok_or("no pending transaction")?;
+    if pending_expired(&p) {
+        let _ = rollback_locked(s);
+        return Err("confirm window expired; rolled back".into());
+    }
     fs::remove_file(s.pending_file()).map_err(|e| e.to_string())
 }
 
 fn rollback(s: &Settings) -> Result<PathBuf, String> {
-    let _guard = lock_state();
+    let _guard = lock_state(s);
+    if read_pending(s).is_none() {
+        return Err("no pending transaction; use rollback-latest for explicit snapshot restore".into());
+    }
     rollback_locked(s)
 }
-/// Restore snapshot, clear UCI deltas, reload, verify health.
-/// On any failure the pending file is kept so boot recovery /
-/// a later retry can still roll back. Caller holds STATE_LOCK.
-fn rollback_locked(s: &Settings) -> Result<PathBuf, String> {
-    let dir = match read_pending(s) {
-        Some(p) => p.snapshot,
-        None => latest_snapshot(s).ok_or("no pending transaction and no snapshot")?,
-    };
+/// Explicit manual restore of the newest snapshot (no pending
+/// required). Never used by watchdog/boot paths.
+fn rollback_latest(s: &Settings) -> Result<PathBuf, String> {
+    let _guard = lock_state(s);
+    if read_pending(s).is_some() { return rollback_locked(s); }
+    let dir = latest_snapshot(s).ok_or("no snapshot")?;
     restore(s, &dir)?;
-    // Clear /tmp/.uci deltas so staged-but-uncommitted values cannot
-    // resurrect the rolled-back config on the next commit.
+    for cfg in &s.configs { let _ = run_cmd(&s.uci, &["revert", cfg]); }
+    reload_services(s)?;
+    Ok(dir)
+}
+/// Restore the pending snapshot, clear UCI deltas, reload, verify.
+/// Requires pending: without one it errors instead of falling back
+/// to the latest snapshot (which could undo a confirmed change).
+/// On failure the pending file is kept for boot/manual retry.
+/// Caller holds the state lock.
+fn rollback_locked(s: &Settings) -> Result<PathBuf, String> {
+    let p = read_pending(s).ok_or("no pending transaction")?;
+    let dir = p.snapshot;
+    restore(s, &dir)?;
     let mut errors = Vec::new();
     for cfg in &s.configs {
         if let Err(e) = run_cmd(&s.uci, &["revert", cfg]) {
@@ -405,8 +557,10 @@ fn rollback_locked(s: &Settings) -> Result<PathBuf, String> {
         }
     }
     if let Err(e) = reload_services(s) { errors.push(e); }
-    let (ok, why) = health_ok();
-    if !ok { errors.push(format!("health after rollback: {why}")); }
+    // Health after rollback is reported via status, but does not
+    // keep pending: restore already happened, and keeping pending
+    // would wedge future applies when health itself is the fault.
+    let _ = health_ok();
     if !errors.is_empty() {
         return Err(format!(
             "rollback incomplete (pending kept): {}", errors.join("; ")));
@@ -421,13 +575,12 @@ fn rollback_locked(s: &Settings) -> Result<PathBuf, String> {
 /// still inside its window is left for the watchdog (caller may
 /// respawn it with the returned token).
 fn boot_recover(s: &Settings) -> Result<Option<String>, String> {
-    let _guard = lock_state();
+    let _guard = lock_state(s);
     let p = match read_pending(s) {
         Some(p) => p,
         None => return Ok(None),
     };
-    let rebooted = !p.boot_id.is_empty() && p.boot_id != boot_id();
-    if p.legacy || rebooted || uptime_now() >= p.deadline_uptime {
+    if pending_expired(&p) {
         rollback_locked(s)?;
         return Ok(None);
     }
@@ -443,7 +596,7 @@ fn watchdog<F: FnMut(u64)>(s: &Settings, token: &str, mut wait: F) -> Result<Str
     // Health probe and sleeping happen WITHOUT the state lock; the
     // lock is taken only to re-verify and roll back.
     let rollback_if_still_pending = |s: &Settings| -> Result<Option<PathBuf>, String> {
-        let _guard = lock_state();
+        let _guard = lock_state(s);
         match read_pending(s) {
             Some(p) if p.token == token => Ok(Some(rollback_locked(s)?)),
             _ => Ok(None),
@@ -454,15 +607,14 @@ fn watchdog<F: FnMut(u64)>(s: &Settings, token: &str, mut wait: F) -> Result<Str
             Some(p) if p.token == token => p,
             _ => return Ok("confirmed or superseded; watchdog exits".into()),
         };
-        let rebooted = !p.boot_id.is_empty() && p.boot_id != boot_id();
-        if p.legacy || rebooted {
+        if pending_expired(&p) && (p.legacy || boot_id().map(|b| b != p.boot_id).unwrap_or(true)) {
             return match rollback_if_still_pending(s)? {
                 Some(dir) => Ok(format!(
                     "reboot/legacy pending: rolled back to {}", dir.display())),
                 None => Ok("confirmed or superseded; watchdog exits".into()),
             };
         }
-        let now = uptime_now();
+        let now = uptime_now().unwrap_or(f64::MAX);
         if now >= p.deadline_uptime {
             return match rollback_if_still_pending(s)? {
                 Some(dir) => Ok(format!("timeout: rolled back to {}", dir.display())),
@@ -499,7 +651,7 @@ fn status_json(s: &Settings) -> String {
         Some(p) => format!(
             "{{\"snapshot\":\"{}\",\"deadline_uptime\":{},\"seconds_left\":{}}}",
             esc(&p.snapshot.display().to_string()), p.deadline_uptime,
-            seconds_left(p.deadline_uptime, uptime_now())),
+            uptime_now().map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(0)),
         None => "null".to_string(),
     };
     format!("{{\"service\":\"owrt-ctrl\",\"stage\":3,\"healthy\":{},\"health\":\"{}\",\"pending\":{}}}",
@@ -599,7 +751,7 @@ fn system_json(s: &Settings) -> String {
         Some(p) => format!(
             "{{\"snapshot\":\"{}\",\"deadline_uptime\":{},\"seconds_left\":{}}}",
             esc(&p.snapshot.display().to_string()), p.deadline_uptime,
-            seconds_left(p.deadline_uptime, uptime_now())),
+            uptime_now().map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(0)),
         None => "null".to_string(),
     };
     format!(
@@ -631,11 +783,13 @@ fn validate_hostname(v: &str) -> Result<(), String> {
 fn validate_lan_ip(v: &str) -> Result<(), String> {
     let ip: std::net::Ipv4Addr = v.parse()
         .map_err(|_| format!("lan_ip {v:?} is not a valid IPv4 address"))?;
-    if ip.is_unspecified() {
-        return Err("lan_ip must not be 0.0.0.0".into());
+    if ip.is_unspecified() || ip.is_broadcast() || ip.is_loopback()
+        || ip.is_multicast() || ip.is_link_local() {
+        return Err(format!("lan_ip {v} is not a usable LAN address"));
     }
-    if ip.is_broadcast() {
-        return Err("lan_ip must not be the broadcast address 255.255.255.255".into());
+    let o = ip.octets();
+    if o[3] == 0 || o[3] == 255 {
+        return Err(format!("lan_ip {v} looks like a network/broadcast address"));
     }
     Ok(())
 }
@@ -735,7 +889,7 @@ fn resolve_token(s: &Settings) -> Result<String, String> {
     if let Some(t) = &s.token {
         if !t.trim().is_empty() { return Ok(t.trim().to_string()); }
     }
-    fs::create_dir_all(&s.state_dir).map_err(|e| e.to_string())?;
+    ensure_state_dir(s)?;
     let path = s.state_dir.join("token");
     if let Ok(existing) = fs::read_to_string(&path) {
         let existing = existing.trim();
@@ -840,7 +994,7 @@ $("btn_rollback").onclick=async()=>{
 };
 async function tick(){
  try{
-  const d=await (await fetch("/api/system")).json();
+  const d=await (await fetch("/api/system",{headers:writeHeaders()})).json();
   const m=d.memory||{},disk=d.disk;
   let h="";
   h+="<p><span class='k'>运行时间</span> "+fmtUp(d.uptime_seconds)+"</p>";
@@ -968,8 +1122,14 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
     let (code, ctype, resp_body) = match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") =>
             (200, "text/html; charset=utf-8", PANEL_HTML.to_string()),
-        ("GET", "/api/system") => (200, "application/json", system_json(s)),
-        ("GET", "/api/status") => (200, "application/json", status_json(s)),
+        ("GET", "/api/system") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", system_json(s)),
+        },
+        ("GET", "/api/status") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", status_json(s)),
+        },
         ("GET", "/healthz") => (200, "text/plain", "ok\n".into()),
         ("POST", "/api/apply") => {
             if let Some(err) = write_gate(s) {
@@ -1067,6 +1227,8 @@ fn main() {
         }),
         "confirm" => confirm(&s).map(|()| "confirmed; change kept".into()),
         "rollback" => rollback(&s).map(|d| format!("rolled back to {}", d.display())),
+        "rollback-latest" => rollback_latest(&s)
+            .map(|d| format!("rolled back to latest snapshot {}", d.display())),
         "status" => Ok(status_json(&s)),
         "system" => Ok(system_json(&s)),
         "serve" => serve(&s).map(|()| String::new()),
@@ -1082,7 +1244,7 @@ fn main() {
             watchdog(&s, &token, |secs| thread::sleep(Duration::from_secs(secs.max(1))))
         }
         other => Err(format!(
-            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|status|system|serve|boot-recover]")),
+            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|rollback-latest|status|system|serve|boot-recover]")),
     };
     match result {
         Ok(msg) => { if !msg.is_empty() { println!("{msg}"); } }
@@ -1117,7 +1279,7 @@ mod tests {
             config_dir,
             state_dir: root.join("state"),
             uci: fake_uci.display().to_string(),
-            reload: "/bin/true".into(),
+            reload: Some("/bin/true".into()),
             timeout_s: 60,
             configs: vec!["network".into(), "wireless".into()],
             token: None,
@@ -1428,6 +1590,28 @@ mod tests {
         env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
     }
 
+    #[test]
+    fn rollback_without_pending_refused_and_lan_ip_strict() {
+        let (s, _root) = temp_settings("nopending");
+        assert!(rollback(&s).is_err());
+        for bad in ["127.0.0.1","224.0.0.1","169.254.1.1","192.168.1.0","192.168.1.255","0.0.0.0"] {
+            assert!(validate_lan_ip(bad).is_err(), "{bad}");
+        }
+        assert!(validate_lan_ip("192.168.1.1").is_ok());
+    }
+    #[test]
+    fn confirm_after_expiry_rolls_back() {
+        let _g = ENV_LOCK.lock().unwrap();
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
+        let (s, _root) = temp_settings("expired");
+        let mut p = apply(&s, &["network.lan.ipaddr=192.168.2.1".into()]).unwrap();
+        p.deadline_uptime = 0.0;
+        write_pending(&s, &p).unwrap();
+        assert!(confirm(&s).is_err());
+        assert!(read_pending(&s).is_none());
+        assert!(!fs::read_to_string(s.config_dir.join("network")).unwrap()
+            .contains("192.168.2.1"));
+    }
     #[test]
     fn system_json_shape_with_missing_proc() {
         let _g = ENV_LOCK.lock().unwrap();
