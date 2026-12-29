@@ -1,4 +1,4 @@
-//! owrt-ctrl stage 4: transactional config engine (stage 1) + status
+//! owrt-ctrl stage 5: transactional config engine (stage 1) + status
 //! panel (stage 2) + controlled writes, beside the official OpenWrt
 //! base (kernel/drivers/procd/netifd/hostapd/fw4/dnsmasq/ubus/
 //! sysupgrade stay untouched). Rust only orchestrates via uci + init.d.
@@ -39,6 +39,15 @@
 //! (logged) by boot-recover/upgrade under the state lock, a legacy
 //! marker without boot_id is never auto-cleared, and unreadable
 //! boot_id refuses the upgrade; config backups keep the newest 3.
+//! Stage 5 (0.5.0) adds read-only full coverage beside LuCI (LuCI
+//! stays as fallback until stage 9): GET /api/net, /api/wifi,
+//! /api/dhcp, /api/firewall and /api/logs (all token-gated, 401
+//! without token), matching CLI commands and five panel cards.
+//! Data comes from parsing UCI files in config_dir, the dnsmasq
+//! lease file, /proc/net/route, `iw station dump` and `logread`;
+//! every source degrades to available:false / empty lists instead
+//! of failing. Secrets are never emitted: wifi key/psk/password
+//! options only surface as key_present:true. No new write paths.
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -68,6 +77,10 @@
 //!   OWRT_CTRL_BOARD_FILE   default /tmp/sysinfo/board_name
 //!   OWRT_CTRL_BOARD        default cudy,tr3000-256mb-v1
 //!   OWRT_CTRL_UPGRADE_SHA256 optional expected image sha256 (hex)
+//!   OWRT_CTRL_LEASES_FILE  default /tmp/dhcp.leases (stage 5)
+//!   OWRT_CTRL_IW_CMD       default "iw dev wlan0 station dump";
+//!                          empty = skip station list (stage 5)
+//!   OWRT_CTRL_LOG_CMD      default "logread -l 100"; empty = skip
 
 use std::env;
 use std::fs;
@@ -114,7 +127,21 @@ impl Settings {
 fn now_epoch() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
-fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n") }
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 // Cross-process lock: in-process Mutex plus flock(2) on
 // <state_dir>/.lock, so CLI, serve and the watchdog child serialize
@@ -844,7 +871,7 @@ fn status_json(s: &Settings) -> String {
             uptime_now().map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(0)),
         None => "null".to_string(),
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":4,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
         ok, esc(&why), pending, upgrade_json(s))
 }
 
@@ -945,13 +972,319 @@ fn system_json(s: &Settings) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"service\":\"owrt-ctrl\",\"stage\":4,\"uptime_seconds\":{},\
+        "{{\"service\":\"owrt-ctrl\",\"stage\":5,\"uptime_seconds\":{},\
          \"loadavg\":{load_json},\
          \"memory\":{{\"total_kb\":{},\"free_kb\":{},\"available_kb\":{}}},\
          \"disk\":{disk_json},\"interfaces\":[{ifaces_json}],\
          \"healthy\":{ok},\"health\":\"{}\",\"pending\":{pending},\
          \"upgrade\":{}}}",
         jnum(uptime), jnum(mt), jnum(mf), jnum(ma), esc(&why), upgrade_json(s))
+}
+
+
+// ---------- stage 5: read-only full coverage ----------
+// Parsers take text (unit-testable); file/command sources degrade
+// to available:false / empty instead of erroring. UCI stays the
+// only config source; nothing here writes. Secret options
+// (key/psk/password/...) are never emitted, only key_present.
+#[derive(Debug, Clone, PartialEq)]
+struct UciSection {
+    typ: String,
+    name: Option<String>,
+    options: Vec<(String, String)>,
+    lists: Vec<(String, String)>,
+}
+impl UciSection {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.options.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+    fn list(&self, key: &str) -> Vec<&str> {
+        self.lists.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect()
+    }
+    fn has_secret(&self) -> bool {
+        self.options.iter().any(|(k, v)| is_secret_key(k) && !v.is_empty())
+    }
+}
+fn is_secret_key(k: &str) -> bool {
+    matches!(k.to_ascii_lowercase().as_str(),
+        "key" | "psk" | "password" | "passphrase" | "secret" | "token"
+        | "private_key" | "preshared_key" | "auth_key" | "pin")
+}
+/// Tokenize one UCI line honoring single/double quotes and escapes.
+fn uci_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    let mut started = false;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    if let Some(n) = chars.next() { cur.push(n); }
+                } else if c == q { quote = None; } else { cur.push(c); }
+            }
+            None => match c {
+                '\'' | '"' => { quote = Some(c); started = true; }
+                '#' if !started => break,
+                c if c.is_whitespace() => {
+                    if started || !cur.is_empty() { out.push(std::mem::take(&mut cur)); started = false; }
+                }
+                '\\' => { if let Some(n) = chars.next() { cur.push(n); started = true; } }
+                c => { cur.push(c); started = true; }
+            },
+        }
+    }
+    if started || !cur.is_empty() { out.push(cur); }
+    out
+}
+fn parse_uci(text: &str) -> Vec<UciSection> {
+    let mut out: Vec<UciSection> = Vec::new();
+    for line in text.lines() {
+        let t = uci_tokens(line.trim());
+        if t.is_empty() { continue; }
+        match t[0].as_str() {
+            "config" if t.len() >= 2 => out.push(UciSection {
+                typ: t[1].clone(),
+                name: t.get(2).cloned(),
+                options: Vec::new(), lists: Vec::new(),
+            }),
+            "option" if t.len() >= 3 => {
+                if let Some(sec) = out.last_mut() {
+                    sec.options.push((t[1].clone(), t[2..].join(" ")));
+                }
+            }
+            "list" if t.len() >= 3 => {
+                if let Some(sec) = out.last_mut() {
+                    sec.lists.push((t[1].clone(), t[2..].join(" ")));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+fn uci_file(s: &Settings, config: &str) -> Option<Vec<UciSection>> {
+    fs::read_to_string(s.config_dir.join(config)).ok().map(|t| parse_uci(&t))
+}
+fn jstr(v: Option<&str>) -> String {
+    v.map(|x| format!("\"{}\"", esc(x))).unwrap_or_else(|| "null".into())
+}
+fn jbool_opt(v: Option<&str>) -> String {
+    match v { Some("1") | Some("true") | Some("yes") | Some("on") => "true".into(),
+              Some(_) => "false".into(), None => "null".into() }
+}
+fn jlist(vals: Vec<&str>) -> String {
+    format!("[{}]", vals.iter().map(|v| format!("\"{}\"", esc(v)))
+        .collect::<Vec<_>>().join(","))
+}
+/// Whitelisted options of a section as JSON fields (secrets excluded).
+fn fields_json(sec: &UciSection, keys: &[&str]) -> String {
+    keys.iter().filter(|k| !is_secret_key(k))
+        .map(|k| format!("\"{k}\":{}", jstr(sec.get(k))))
+        .collect::<Vec<_>>().join(",")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Lease { expiry: u64, mac: String, ip: String, hostname: String }
+fn parse_leases(text: &str) -> Vec<Lease> {
+    text.lines().filter_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 { return None; }
+        Some(Lease { expiry: f[0].parse().ok()?, mac: f[1].into(),
+                     ip: f[2].into(),
+                     hostname: if f[3] == "*" { String::new() } else { f[3].into() } })
+    }).collect()
+}
+
+/// Default gateway from `ip route` text or /proc/net/route text.
+fn parse_default_gateway(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.first() == Some(&"default") {
+            if let Some(pos) = f.iter().position(|x| *x == "via") {
+                return f.get(pos + 1).map(|s| s.to_string());
+            }
+        }
+        // /proc/net/route: Iface Destination Gateway Flags ... (hex LE)
+        if f.len() >= 4 && f[1] == "00000000" && f[2] != "00000000" {
+            if let Ok(v) = u32::from_str_radix(f[2], 16) {
+                let b = v.to_le_bytes();
+                return Some(format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Station { mac: String, signal_dbm: Option<i64>,
+                 rx_mbit: Option<f64>, tx_mbit: Option<f64>,
+                 connected_seconds: Option<u64> }
+fn parse_stations(text: &str) -> Vec<Station> {
+    let mut out: Vec<Station> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Station ") {
+            if let Some(mac) = rest.split_whitespace().next() {
+                out.push(Station { mac: mac.into(), signal_dbm: None,
+                    rx_mbit: None, tx_mbit: None, connected_seconds: None });
+            }
+            continue;
+        }
+        let Some(st) = out.last_mut() else { continue };
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim();
+            match k.trim() {
+                "signal" => st.signal_dbm =
+                    v.split_whitespace().next().and_then(|x| x.parse().ok()),
+                "rx bitrate" => st.rx_mbit =
+                    v.split_whitespace().next().and_then(|x| x.parse().ok()),
+                "tx bitrate" => st.tx_mbit =
+                    v.split_whitespace().next().and_then(|x| x.parse().ok()),
+                "connected time" => st.connected_seconds =
+                    v.split_whitespace().next().and_then(|x| x.parse().ok()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn redact_log_line(line: &str) -> String {
+    // Best-effort: mask value after key=/password=/psk= style tokens.
+    let mut out = String::with_capacity(line.len());
+    for tok in line.split_inclusive(char::is_whitespace) {
+        let lower = tok.to_ascii_lowercase();
+        let mut masked = false;
+        for pat in ["key=", "password=", "psk=", "passphrase=", "secret=", "token="] {
+            if let Some(pos) = lower.find(pat) {
+                out.push_str(&tok[..pos + pat.len()]);
+                out.push_str("***");
+                if tok.ends_with(char::is_whitespace) { out.push(' '); }
+                masked = true;
+                break;
+            }
+        }
+        if !masked { out.push_str(tok); }
+    }
+    out.chars().take(512).collect()
+}
+fn parse_logs(text: &str, limit: usize) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(limit);
+    lines[start..].iter().map(|l| redact_log_line(l)).collect()
+}
+
+fn run_env_cmd(var: &str, default: &str) -> Option<String> {
+    let cmd = env::var(var).unwrap_or_else(|_| default.into());
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    if parts.is_empty() { return None; }
+    let cap = run_capture_timeout(parts[0], &parts[1..], Duration::from_secs(3)).ok()?;
+    if cap.success { Some(cap.stdout) } else { None }
+}
+
+fn net_json(s: &Settings) -> String {
+    let secs = uci_file(s, "network");
+    let ifaces = secs.as_ref().map(|all| all.iter()
+        .filter(|x| x.typ == "interface")
+        .map(|x| format!(
+            "{{\"name\":{},\"proto\":{},\"device\":{},\"ipaddr\":{},\"netmask\":{},\"gateway\":{},\"dns\":{},\"disabled\":{}}}",
+            jstr(x.name.as_deref()), jstr(x.get("proto")), jstr(x.get("device")),
+            jstr(x.get("ipaddr")), jstr(x.get("netmask")), jstr(x.get("gateway")),
+            jlist(x.list("dns")), jbool_opt(x.get("disabled"))))
+        .collect::<Vec<_>>().join(",")).unwrap_or_default();
+    let gateway = proc_text("net/route").and_then(|t| parse_default_gateway(&t));
+    let counters = proc_text("net/dev").map(|t| parse_net_dev(&t)).unwrap_or_default();
+    let counters_json = counters.iter()
+        .map(|(n, rx, tx)| format!(
+            "{{\"name\":\"{}\",\"rx_bytes\":{rx},\"tx_bytes\":{tx}}}", esc(n)))
+        .collect::<Vec<_>>().join(",");
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
+        secs.is_some(), jstr(gateway.as_deref()))
+}
+
+fn wifi_json(s: &Settings) -> String {
+    let secs = uci_file(s, "wireless");
+    let devices = secs.as_ref().map(|all| all.iter()
+        .filter(|x| x.typ == "wifi-device")
+        .map(|x| format!("{{\"name\":{},\"type\":{},\"channel\":{},\"htmode\":{},\"txpower\":{},\"country\":{},\"disabled\":{}}}",
+            jstr(x.name.as_deref()), jstr(x.get("type")), jstr(x.get("channel")),
+            jstr(x.get("htmode")), jstr(x.get("txpower")), jstr(x.get("country")),
+            jbool_opt(x.get("disabled"))))
+        .collect::<Vec<_>>().join(",")).unwrap_or_default();
+    let ifaces = secs.as_ref().map(|all| all.iter()
+        .filter(|x| x.typ == "wifi-iface")
+        .map(|x| format!("{{\"device\":{},\"network\":{},\"mode\":{},\"ssid\":{},\"encryption\":{},\"key_present\":{},\"disabled\":{},\"hidden\":{}}}",
+            jstr(x.get("device")), jstr(x.get("network")), jstr(x.get("mode")),
+            jstr(x.get("ssid")), jstr(x.get("encryption")), x.has_secret(),
+            jbool_opt(x.get("disabled")), jbool_opt(x.get("hidden"))))
+        .collect::<Vec<_>>().join(",")).unwrap_or_default();
+    let stations_text = run_env_cmd("OWRT_CTRL_IW_CMD", "iw dev wlan0 station dump");
+    let stations = stations_text.as_deref().map(parse_stations).unwrap_or_default();
+    let stations_json = stations.iter().map(|st| format!(
+        "{{\"mac\":\"{}\",\"signal_dbm\":{},\"rx_mbit\":{},\"tx_mbit\":{},\"connected_seconds\":{}}}",
+        esc(&st.mac), jnum(st.signal_dbm), jnum(st.rx_mbit),
+        jnum(st.tx_mbit), jnum(st.connected_seconds)))
+        .collect::<Vec<_>>().join(",");
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
+        secs.is_some(), stations_text.is_some())
+}
+
+fn dhcp_json(s: &Settings) -> String {
+    let secs = uci_file(s, "dhcp");
+    let pools = secs.as_ref().map(|all| all.iter()
+        .filter(|x| x.typ == "dhcp")
+        .map(|x| format!("{{\"name\":{},\"interface\":{},\"start\":{},\"limit\":{},\"leasetime\":{},\"ignore\":{}}}",
+            jstr(x.name.as_deref()), jstr(x.get("interface")), jstr(x.get("start")),
+            jstr(x.get("limit")), jstr(x.get("leasetime")), jbool_opt(x.get("ignore"))))
+        .collect::<Vec<_>>().join(",")).unwrap_or_default();
+    let hosts = secs.as_ref().map(|all| all.iter()
+        .filter(|x| x.typ == "host")
+        .map(|x| format!("{{\"name\":{},\"mac\":{},\"ip\":{}}}",
+            jstr(x.get("name").or(x.name.as_deref())), jstr(x.get("mac")),
+            jstr(x.get("ip"))))
+        .collect::<Vec<_>>().join(",")).unwrap_or_default();
+    let leases_path = env::var("OWRT_CTRL_LEASES_FILE")
+        .unwrap_or_else(|_| "/tmp/dhcp.leases".into());
+    let leases_text = fs::read_to_string(&leases_path).ok();
+    let leases = leases_text.as_deref().map(parse_leases).unwrap_or_default();
+    let leases_json = leases.iter().map(|l| format!(
+        "{{\"expiry\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"hostname\":\"{}\"}}",
+        l.expiry, esc(&l.mac), esc(&l.ip), esc(&l.hostname)))
+        .collect::<Vec<_>>().join(",");
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
+        secs.is_some(), leases_text.is_some())
+}
+
+fn firewall_json(s: &Settings) -> String {
+    let secs = uci_file(s, "firewall");
+    let pick = |typ: &str, keys: &[&str]| -> String {
+        secs.as_ref().map(|all| all.iter().filter(|x| x.typ == typ)
+            .map(|x| if keys.contains(&"name") {
+                    format!("{{{}}}", fields_json(x, keys))
+                } else {
+                    format!("{{\"name\":{}, {}}}", jstr(x.name.as_deref()),
+                            fields_json(x, keys))
+                })
+            .collect::<Vec<_>>().join(",")).unwrap_or_default()
+    };
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
+        secs.is_some(),
+        pick("defaults", &["input", "output", "forward", "syn_flood"]),
+        pick("zone", &["name", "input", "output", "forward", "masq", "mtu_fix"]),
+        pick("forwarding", &["src", "dest"]),
+        pick("rule", &["name", "src", "dest", "proto", "dest_port", "target", "enabled"]),
+        pick("redirect", &["name", "src", "src_dport", "dest", "dest_ip", "dest_port", "proto", "target", "enabled"]))
+}
+
+fn logs_json() -> String {
+    let text = run_env_cmd("OWRT_CTRL_LOG_CMD", "logread -l 100");
+    let lines = text.as_deref().map(|t| parse_logs(t, 100)).unwrap_or_default();
+    let lines_json = lines.iter()
+        .map(|l| format!("\"{}\"", esc(l))).collect::<Vec<_>>().join(",");
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"lines\":[{lines_json}]}}",
+        text.is_some())
 }
 
 // ---------- stage 3: controlled writes (whitelist + token) ----------
@@ -1418,7 +1751,7 @@ impl Sha256 {
 const PANEL_HTML: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>owrt-ctrl 状态面板（阶段4）</title>
+<title>owrt-ctrl 状态面板（阶段5）</title>
 <style>body{font-family:system-ui,sans-serif;margin:16px;background:#111;color:#eee}
 .card{background:#1d1d1d;border:1px solid #333;border-radius:10px;padding:12px 16px;margin:10px 0}
 h1{font-size:20px}.k{color:#9aa}.warn{color:#ffb020}.bad{color:#ff5555}.ok{color:#4caf50}
@@ -1426,10 +1759,15 @@ table{border-collapse:collapse}td,th{padding:2px 14px 2px 0;text-align:left}
 label{display:block;margin:8px 0 2px;color:#9aa}
 input{background:#111;color:#eee;border:1px solid #444;border-radius:6px;padding:8px;width:100%;box-sizing:border-box}
 button{background:#2e7d32;color:#fff;border:0;border-radius:6px;padding:9px 18px;margin:10px 8px 2px 0;cursor:pointer}
-button.danger{background:#b71c1c}button:disabled{background:#444;cursor:default}</style></head>
-<body><h1>owrt-ctrl 状态面板（阶段4 · 受控写 + 升级守卫）</h1>
+button.danger{background:#b71c1c}pre{white-space:pre-wrap;word-break:break-all;font-size:12px}button:disabled{background:#444;cursor:default}</style></head>
+<body><h1>owrt-ctrl 状态面板（阶段5 · 只读全覆盖 + 受控写 + 升级守卫）</h1>
 <div class="card" id="main">加载中…</div>
 <div class="card"><b>网络接口流量</b><div id="ifaces">加载中…</div></div>
+<div class="card"><b>网络（只读）</b><pre id="ro_net">加载中…</pre></div>
+<div class="card"><b>无线（只读，密钥不回显）</b><pre id="ro_wifi">加载中…</pre></div>
+<div class="card"><b>DHCP / 租约（只读）</b><pre id="ro_dhcp">加载中…</pre></div>
+<div class="card"><b>防火墙（只读）</b><pre id="ro_firewall">加载中…</pre></div>
+<div class="card"><b>系统日志（只读，最近100行）</b><pre id="ro_logs">加载中…</pre></div>
 <div class="card"><b>设置（只填要改的项）</b>
 <label>主机名 hostname（字母/数字/连字符，1-63）</label>
 <input id="f_hostname" maxlength="63" placeholder="例如 myrouter">
@@ -1540,6 +1878,19 @@ async function tick(){
  }catch(e){$("main").innerHTML="<span class='bad'>读取失败："+e+"</span>";}
 }
 tick();setInterval(tick,3000);
+async function tickRo(){
+ for(const name of ["net","wifi","dhcp","firewall","logs"]){
+  const el=$("ro_"+name);
+  try{
+   const r=await fetch("/api/"+name,{headers:writeHeaders()});
+   const d=await r.json().catch(()=>({}));
+   el.textContent=r.ok?JSON.stringify(d,null,1):("读取失败 HTTP "+r.status+" "+(d.error||""));
+  }catch(e){el.textContent="读取失败："+e;}
+ }
+}
+$("f_token").addEventListener("change",tickRo);
+tickRo();setInterval(tickRo,15000);
+
 </script></body></html>
 "#;
 
@@ -1655,6 +2006,26 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
         ("GET", "/api/status") => match write_gate(s) {
             Some(err) => err,
             None => (200, "application/json", status_json(s)),
+        },
+        ("GET", "/api/net") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", net_json(s)),
+        },
+        ("GET", "/api/wifi") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", wifi_json(s)),
+        },
+        ("GET", "/api/dhcp") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", dhcp_json(s)),
+        },
+        ("GET", "/api/firewall") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", firewall_json(s)),
+        },
+        ("GET", "/api/logs") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", logs_json()),
         },
         ("GET", "/healthz") => (200, "text/plain", "ok\n".into()),
         ("POST", "/api/apply") => {
@@ -1795,6 +2166,11 @@ fn main() {
             .map(|d| format!("rolled back to latest snapshot {}", d.display())),
         "status" => Ok(status_json(&s)),
         "system" => Ok(system_json(&s)),
+        "net" => Ok(net_json(&s)),
+        "wifi" => Ok(wifi_json(&s)),
+        "dhcp" => Ok(dhcp_json(&s)),
+        "firewall" => Ok(firewall_json(&s)),
+        "logs" => Ok(logs_json()),
         "serve" => serve(&s).map(|()| String::new()),
         "boot-recover" => boot_recover(&s).map(|pending| match pending {
             Some(token) => {
@@ -1826,7 +2202,7 @@ fn main() {
             watchdog(&s, &token, |secs| thread::sleep(Duration::from_secs(secs.max(1))))
         }
         other => Err(format!(
-            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|rollback-latest|status|system|serve|boot-recover|upgrade-check [sha256]|upgrade --yes [sha256]]")),
+            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|rollback-latest|status|system|net|wifi|dhcp|firewall|logs|serve|boot-recover|upgrade-check [sha256]|upgrade --yes [sha256]]")),
     };
     match result {
         Ok(msg) => { if !msg.is_empty() { println!("{msg}"); } }
@@ -2203,7 +2579,7 @@ mod tests {
         let (s, _root) = temp_settings("sysjson");
         let j = system_json(&s);
         // Unreadable /proc + failing df => nulls, still valid shape.
-        assert!(j.contains("\"stage\":4"), "{j}");
+        assert!(j.contains("\"stage\":5"), "{j}");
         assert!(j.contains("\"uptime_seconds\":null"), "{j}");
         assert!(j.contains("\"loadavg\":null"), "{j}");
         assert!(j.contains("\"total_kb\":null"), "{j}");
@@ -2464,6 +2840,86 @@ mod tests {
         assert!(s.state_dir.join("backup-4.tar.gz").exists());
         assert!(!s.state_dir.join("backup-0.tar.gz").exists());
         clear_upgrade_env();
+    }
+
+    // ---- stage 5 read-only parsers ----
+    #[test]
+    fn parse_uci_quotes_lists_comments() {
+        let secs = parse_uci(
+            "# comment\nconfig interface 'lan'\n\toption proto 'static'\n\
+             \toption ipaddr \"192.168.1.1\"\n\tlist dns '223.5.5.5'\n\tlist dns '8.8.8.8'\n\
+             config wifi-iface\n\toption ssid 'My WiFi #1'\n\toption key 's3cret'\n");
+        assert_eq!(secs.len(), 2);
+        assert_eq!(secs[0].name.as_deref(), Some("lan"));
+        assert_eq!(secs[0].get("ipaddr"), Some("192.168.1.1"));
+        assert_eq!(secs[0].list("dns"), vec!["223.5.5.5", "8.8.8.8"]);
+        assert_eq!(secs[1].get("ssid"), Some("My WiFi #1"));
+        assert!(secs[1].has_secret());
+    }
+    #[test]
+    fn wifi_json_never_leaks_key() {
+        let (s, root) = temp_settings("s5wifi");
+        fs::write(s.config_dir.join("wireless"),
+            "config wifi-device 'radio0'\n\toption channel '6'\n\
+             config wifi-iface\n\toption device 'radio0'\n\toption ssid 'Home'\n\
+             \toption encryption 'psk2'\n\toption key 's3cret-pass'\n").unwrap();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        env::set_var("OWRT_CTRL_IW_CMD", "");
+        let j = wifi_json(&s);
+        env::remove_var("OWRT_CTRL_IW_CMD");
+        assert!(j.contains("\"stage\":5"), "{j}");
+        assert!(j.contains("\"key_present\":true"), "{j}");
+        assert!(!j.contains("s3cret"), "key leaked: {j}");
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn leases_gateway_stations_logs_parsers() {
+        let leases = parse_leases("1893456000 aa:bb:cc:dd:ee:ff 192.168.1.100 phone 01:aa\njunk\n");
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].hostname, "phone");
+        assert_eq!(parse_default_gateway("default via 192.168.1.1 dev eth0 proto dhcp\n").as_deref(),
+                   Some("192.168.1.1"));
+        // /proc/net/route gateway hex LE: 0101A8C0 = 192.168.1.1
+        assert_eq!(parse_default_gateway(
+            "Iface Destination Gateway Flags\neth0 00000000 0101A8C0 0003\n").as_deref(),
+            Some("192.168.1.1"));
+        let st = parse_stations(
+            "Station aa:bb:cc:dd:ee:ff (on wlan0)\n\tsignal: -52 dBm\n\
+             \trx bitrate: 433.3 MBit/s\n\ttx bitrate: 390.0 MBit/s\n\
+             \tconnected time: 3600 seconds\n");
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].signal_dbm, Some(-52));
+        assert_eq!(st[0].connected_seconds, Some(3600));
+        let logs = parse_logs("a key=abc123 b\nline2\n", 100);
+        assert!(!logs[0].contains("abc123"), "{logs:?}");
+        assert_eq!(parse_logs("1\n2\n3\n", 2), vec!["2".to_string(), "3".to_string()]);
+    }
+    #[test]
+    fn stage5_json_degrades_without_files() {
+        let (s, root) = temp_settings("s5degrade");
+        for f in ["network", "wireless", "firewall", "dhcp", "system"] {
+            let _ = fs::remove_file(s.config_dir.join(f));
+        }
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        env::set_var("OWRT_CTRL_IW_CMD", "");
+        env::set_var("OWRT_CTRL_LOG_CMD", "");
+        env::set_var("OWRT_CTRL_LEASES_FILE", root.join("no-leases").to_str().unwrap());
+        for j in [net_json(&s), wifi_json(&s), dhcp_json(&s), firewall_json(&s), logs_json()] {
+            assert!(j.contains("\"stage\":5"), "{j}");
+            assert!(j.contains("\"available\":false"), "{j}");
+        }
+        env::remove_var("OWRT_CTRL_IW_CMD");
+        env::remove_var("OWRT_CTRL_LOG_CMD");
+        env::remove_var("OWRT_CTRL_LEASES_FILE");
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn panel_has_stage5_cards_textcontent() {
+        for id in ["ro_net", "ro_wifi", "ro_dhcp", "ro_firewall", "ro_logs"] {
+            assert!(PANEL_HTML.contains(id), "missing {id}");
+        }
+        assert!(PANEL_HTML.contains("/api/\"+name"));
+        assert!(PANEL_HTML.contains("el.textContent"));
     }
 
 }
