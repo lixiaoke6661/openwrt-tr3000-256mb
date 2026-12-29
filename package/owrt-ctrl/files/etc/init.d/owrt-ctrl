@@ -1,10 +1,11 @@
 #!/bin/sh /etc/rc.common
-# owrt-ctrl stage 3 fix3 (0.3.3) procd service. Install as /etc/init.d/owrt-ctrl,
+# owrt-ctrl stage 4 fix (0.4.1) procd service. Install as /etc/init.d/owrt-ctrl,
 # binary at /usr/sbin/owrt-ctrl. Serves panel + HTTP API on :8081 and, on boot,
 # rolls back any transaction that was pending across a reboot/power loss.
 # Write auth always on: owrt-ctrl.main.token in /etc/config/owrt-ctrl
 # (no spaces) pins the token; empty = auto-generated /etc/owrt-ctrl/token.
-# POST /api/apply|confirm|rollback require the X-Owrt-Token header.
+# POST /api/apply|confirm|rollback|upgrade-check|upgrade require
+# the X-Owrt-Token header. Upgrade image: /tmp/owrt-upgrade.bin only.
 # /api/system and /api/status also require it; panel + /healthz public.
 
 START=95
