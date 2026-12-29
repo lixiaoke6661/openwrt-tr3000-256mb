@@ -33,7 +33,12 @@
 //! guard: sysupgrade only from the fixed image path, size/board/
 //! optional-sha256 checks, `sysupgrade -T` dry test, refusal while a
 //! config transaction is pending, pre-upgrade snapshot + config
-//! backup + marker, then a detached sysupgrade spawn.
+//! backup + marker, then a detached sysupgrade spawn. Stage 4 fix
+//! (0.4.1): the marker records boot_id -- same-boot marker refuses a
+//! second upgrade, a marker from a previous boot is auto-cleared
+//! (logged) by boot-recover/upgrade under the state lock, a legacy
+//! marker without boot_id is never auto-cleared, and unreadable
+//! boot_id refuses the upgrade; config backups keep the newest 3.
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -755,6 +760,12 @@ fn rollback_locked(s: &Settings) -> Result<PathBuf, String> {
 /// respawn it with the returned token).
 fn boot_recover(s: &Settings) -> Result<Option<String>, String> {
     let _guard = lock_state(s)?;
+    // 0.4.1: clear a previous-boot upgrade marker first (same lock).
+    // Failure here must not block pending rollback: log and continue.
+    if let Err(e) = clear_stale_marker(s) {
+        eprintln!("owrt-ctrl: upgrade marker check at boot: {e}");
+    }
+    prune_backups(s, 3, None);
     let p = match read_pending(s) {
         Some(p) => p,
         None => return Ok(None),
@@ -1113,8 +1124,71 @@ fn sysupgrade_bin() -> String {
     env::var("OWRT_CTRL_SYSUPGRADE").unwrap_or_else(|_| "sysupgrade".into())
 }
 fn upgrade_marker(s: &Settings) -> PathBuf { s.state_dir.join("upgrade.marker") }
+/// boot_id recorded in the marker: None = no marker file,
+/// Some(None) = legacy marker without boot_id (0.4.0), Some(Some(b)).
+fn marker_boot_id(s: &Settings) -> Option<Option<String>> {
+    let text = fs::read_to_string(upgrade_marker(s)).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("boot_id=") {
+            let v = v.trim();
+            if !v.is_empty() { return Some(Some(v.to_string())); }
+        }
+    }
+    Some(None)
+}
+/// Caller must hold the state lock. Clears (and logs) a marker from
+/// a previous boot -- the upgrade it guarded has rebooted past.
+/// Same-boot marker stays (refuses a second upgrade); a legacy
+/// marker without boot_id is NEVER auto-cleared (cannot prove the
+/// upgrade happened); unreadable current boot_id is an error so
+/// upgrade() refuses instead of guessing.
+fn clear_stale_marker(s: &Settings) -> Result<bool, String> {
+    match marker_boot_id(s) {
+        None => Ok(false),
+        Some(None) => {
+            eprintln!("owrt-ctrl: legacy upgrade marker without boot_id kept;                        remove /etc/owrt-ctrl/upgrade.marker manually only if no upgrade is in flight");
+            Ok(false)
+        }
+        Some(Some(marked)) => {
+            let current = boot_id()
+                .ok_or("boot_id unreadable; refusing to judge upgrade marker")?;
+            if marked == current { return Ok(false); }
+            fs::remove_file(upgrade_marker(s))
+                .map_err(|e| format!("remove stale upgrade marker: {e}"))?;
+            if let Ok(d) = fs::File::open(&s.state_dir) { let _ = d.sync_all(); }
+            eprintln!("owrt-ctrl: cleared upgrade marker from previous boot ({marked} != {current})");
+            Ok(true)
+        }
+    }
+}
+/// Keep only the newest `keep` backup-*.tar.gz in state_dir
+/// (mtime order, name tiebreak; `protect` is never deleted).
+/// Caller must hold the state lock.
+fn prune_backups(s: &Settings, keep: usize, protect: Option<&Path>) {
+    let mut files: Vec<(SystemTime, PathBuf)> = match fs::read_dir(&s.state_dir) {
+        Ok(rd) => rd.flatten().map(|e| e.path())
+            .filter(|p| p.is_file() && p.file_name()
+                .map(|n| { let n = n.to_string_lossy();
+                           n.starts_with("backup-") && n.ends_with(".tar.gz") })
+                .unwrap_or(false))
+            .map(|p| (fs::metadata(&p).and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH), p))
+            .collect(),
+        Err(_) => return,
+    };
+    files.sort();
+    let mut excess = files.len().saturating_sub(keep);
+    for (_, old) in &files {
+        if excess == 0 { break; }
+        if protect.map(|p| p == old.as_path()).unwrap_or(false) { continue; }
+        if fs::remove_file(old).is_ok() {
+            eprintln!("owrt-ctrl: pruned old config backup {}", old.display());
+            excess -= 1;
+        }
+    }
+}
 #[derive(Debug, Clone)]
-struct UpgradeInfo { image: PathBuf, size: u64, board: String, sha256: String }
+struct UpgradeInfo { image: PathBuf, size: u64, board: String, sha256: String, pending: bool, marker: bool }
 #[derive(Debug)]
 struct UpgradeStarted { info: UpgradeInfo, snapshot: PathBuf, backup: PathBuf }
 
@@ -1148,7 +1222,6 @@ fn valid_sha256_hex(v: &str) -> bool {
 /// from the caller, else OWRT_CTRL_UPGRADE_SHA256, else unchecked
 /// (the computed digest is still reported).
 fn upgrade_check(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeInfo, String> {
-    let _ = s;
     let image = upgrade_image();
     let meta = fs::metadata(&image)
         .map_err(|e| format!("upgrade image {} not readable: {e}", image.display()))?;
@@ -1191,16 +1264,21 @@ fn upgrade_check(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeInfo
     let img = image.display().to_string();
     run_cmd(&sysupgrade_bin(), &["-T", &img])
         .map_err(|e| format!("sysupgrade -T rejected the image: {e}"))?;
-    Ok(UpgradeInfo { image, size, board, sha256: digest })
+    Ok(UpgradeInfo { image, size, board, sha256: digest,
+        pending: read_pending(s).is_some(), marker: upgrade_marker(s).exists() })
 }
 
 fn upgrade(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeStarted, String> {
     let _guard = lock_state(s)?;
+    // Previous-boot marker auto-clears; same-boot/legacy stays and
+    // refuses below; unreadable boot_id refuses outright.
+    clear_stale_marker(s)?;
+    let boot = boot_id().ok_or("boot_id unreadable; refusing to upgrade")?;
     if read_pending(s).is_some() {
         return Err("a config transaction is pending; confirm or rollback before upgrading".into());
     }
     if upgrade_marker(s).exists() {
-        return Err("upgrade marker exists; an upgrade was already started (remove /etc/owrt-ctrl/upgrade.marker only if it did not happen)".into());
+        return Err("upgrade marker exists for this boot (or legacy marker without boot_id); an upgrade was already started (remove /etc/owrt-ctrl/upgrade.marker only if it did not happen)".into());
     }
     let info = upgrade_check(s, expected_sha)?;
     let snap = snapshot(s, "pre-upgrade")?;
@@ -1213,10 +1291,11 @@ fn upgrade(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeStarted, S
         Ok(m) if m.is_file() && m.len() > 0 => {}
         _ => return Err("config backup missing/empty, upgrade aborted".into()),
     }
+    prune_backups(s, 3, Some(&backup));
     let marker_body = format!(
-        "image={}\nsize={}\nboard={}\nsha256={}\nsnapshot={}\nbackup={}\nepoch={}\n",
+        "image={}\nsize={}\nboard={}\nsha256={}\nsnapshot={}\nbackup={}\nepoch={}\nboot_id={}\n",
         info.image.display(), info.size, info.board, info.sha256,
-        snap.display(), backup.display(), now_epoch());
+        snap.display(), backup.display(), now_epoch(), boot);
     {
         let mut f = fs::OpenOptions::new().write(true).create_new(true)
             .mode(0o600).open(upgrade_marker(s))
@@ -1225,9 +1304,10 @@ fn upgrade(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeStarted, S
         f.sync_all().map_err(|e| e.to_string())?;
     }
     // Detached spawn: sysupgrade stops services and reboots; this
-    // process must not wait on it. Marker stays as the record (and
-    // blocks a second upgrade) until manually cleared after reboot
-    // verification.
+    // process must not wait on it. Marker blocks a second upgrade
+    // this boot; after the reboot, boot-recover/upgrade auto-clears
+    // it via boot_id mismatch. Spawn failure keeps the marker, so a
+    // same-boot retry is refused (manual clear only if sure).
     let img = info.image.display().to_string();
     Command::new(sysupgrade_bin()).arg(&img)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -1369,7 +1449,7 @@ button.danger{background:#b71c1c}button:disabled{background:#444;cursor:default}
 </div>
 <div class="card"><b>固件升级（守卫）</b>
 <p class="k">先把固件传到路由器固定路径：scp 固件.bin root@路由器:/tmp/owrt-upgrade.bin<br>
-升级前自动校验大小/机型/可选 sha256 并跑 sysupgrade -T 测试，再快照+备份配置；有待确认事务时拒绝升级。</p>
+升级前自动校验大小/机型/可选 sha256 并跑 sysupgrade -T 测试，再快照+备份配置；有待确认事务时拒绝升级。<br><b>升级默认保留配置</b>（keep config），不提供不保留配置升级。</p>
 <p id="upgrade_info">升级文件：读取中…</p>
 <label>期望 sha256（可选，64 位十六进制）</label>
 <input id="f_sha256" maxlength="64" placeholder="可留空">
@@ -1421,11 +1501,11 @@ function shaBody(){
 $("btn_upgrade_check").onclick=async()=>{
  try{
   const d=await post("/api/upgrade-check",shaBody());
-  $("upgrade_msg").innerHTML="<span class='ok'>检查通过："+d.size+" 字节，机型 "+d.board+"，sha256 "+d.sha256+"</span>";
+  $("upgrade_msg").innerHTML="<span class='ok'>检查通过："+d.size+" 字节，机型 "+d.board+"，sha256 "+d.sha256+"（默认保留配置）</span>"+(d.pending?"<span class='warn'> 注意：有待确认事务，升级会被拒绝</span>":"")+(d.marker?"<span class='warn'> 注意：已有升级标记，升级会被拒绝</span>":"");
  }catch(e){$("upgrade_msg").innerHTML="<span class='bad'>检查失败："+e.message+"</span>";}
 };
 $("btn_upgrade").onclick=async()=>{
- if(!confirm("确认升级？路由器将重启，升级前会自动快照并备份配置。"))return;
+ if(!confirm("确认升级？路由器将重启，默认保留配置，升级前会自动快照并备份配置。"))return;
  try{
   const d=await post("/api/upgrade",shaBody());
   $("upgrade_msg").innerHTML="<span class='warn'>升级已启动，备份："+d.backup+"，等待重启…</span>";
@@ -1616,9 +1696,9 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
             } else {
                 match parse_sha_body(&body).and_then(|sha| upgrade_check(s, sha.as_deref())) {
                     Ok(info) => (200, "application/json", format!(
-                        "{{\"ok\":true,\"image\":\"{}\",\"size\":{},\"board\":\"{}\",\"sha256\":\"{}\"}}",
+                        "{{\"ok\":true,\"image\":\"{}\",\"size\":{},\"board\":\"{}\",\"sha256\":\"{}\",\"pending\":{},\"marker\":{},\"keep_config\":true}}",
                         esc(&info.image.display().to_string()), info.size,
-                        esc(&info.board), info.sha256)),
+                        esc(&info.board), info.sha256, info.pending, info.marker)),
                     Err(e) => json_err(409, &e),
                 }
             }
@@ -1726,8 +1806,8 @@ fn main() {
         "upgrade-check" => {
             let sha = args.get(1).map(|x| x.as_str());
             upgrade_check(&s, sha).map(|i| format!(
-                "upgrade check ok: {} {} bytes board={} sha256={}",
-                i.image.display(), i.size, i.board, i.sha256))
+                "upgrade check ok: {} {} bytes board={} sha256={} pending={} marker={} keep_config=true (default; no wipe option)",
+                i.image.display(), i.size, i.board, i.sha256, i.pending, i.marker))
         }
         "upgrade" => {
             if !args[1..].iter().any(|a| a == "--yes") {
@@ -2243,12 +2323,21 @@ mod tests {
     }
     fn clear_upgrade_env() {
         for k in ["OWRT_CTRL_UPGRADE_IMAGE", "OWRT_CTRL_BOARD_FILE",
-                  "OWRT_CTRL_SYSUPGRADE", "OWRT_CTRL_UPGRADE_SHA256"] {
+                  "OWRT_CTRL_SYSUPGRADE", "OWRT_CTRL_UPGRADE_SHA256",
+                  "OWRT_CTRL_BOOT_ID_FILE"] {
             env::remove_var(k);
         }
     }
     #[test]
     fn sha256_known_vectors() {
+        // Empty string.
+        assert_eq!(Sha256::new().finish_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        // 56-byte FIPS example: padding spills into a second block.
+        let mut h = Sha256::new();
+        h.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(h.finish_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
         let mut h = Sha256::new();
         h.update(b"abc");
         assert_eq!(h.finish_hex(),
@@ -2328,4 +2417,53 @@ mod tests {
         assert!(parse_sha_body("path=/etc/passwd").is_err());
         clear_upgrade_env();
     }
+    #[test]
+    fn marker_boot_lifecycle_and_backup_prune() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = temp_settings("markerboot");
+        fake_upgrade_env(&root, 1024 * 1024, "#!/bin/sh\nexit 0\n");
+        let boot_file = root.join("boot_id");
+        fs::write(&boot_file, "boot-A\n").unwrap();
+        env::set_var("OWRT_CTRL_BOOT_ID_FILE", &boot_file);
+        ensure_state_dir(&s).unwrap();
+        // Previous-boot marker: boot_recover auto-clears it.
+        fs::write(upgrade_marker(&s), "image=x\nboot_id=boot-OLD\n").unwrap();
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(!upgrade_marker(&s).exists(), "stale marker not cleared");
+        // Same-boot marker: kept, upgrade refused.
+        fs::write(upgrade_marker(&s), "image=x\nboot_id=boot-A\n").unwrap();
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(upgrade_marker(&s).exists(), "same-boot marker cleared!");
+        assert!(upgrade(&s, None).unwrap_err().contains("marker"));
+        // Legacy marker without boot_id: never auto-cleared.
+        fs::write(upgrade_marker(&s), "image=x\nepoch=1\n").unwrap();
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(upgrade_marker(&s).exists(), "legacy marker auto-cleared!");
+        assert!(upgrade(&s, None).unwrap_err().contains("marker"));
+        // Unreadable boot_id: upgrade refused even with no marker.
+        fs::remove_file(upgrade_marker(&s)).unwrap();
+        env::set_var("OWRT_CTRL_BOOT_ID_FILE", root.join("no-such-boot"));
+        assert!(upgrade(&s, None).unwrap_err().contains("boot_id unreadable"));
+        env::set_var("OWRT_CTRL_BOOT_ID_FILE", &boot_file);
+        // upgrade_check reports pending/marker explicitly.
+        let info = upgrade_check(&s, None).unwrap();
+        assert!(!info.pending && !info.marker);
+        fs::write(upgrade_marker(&s), "boot_id=boot-A\n").unwrap();
+        assert!(upgrade_check(&s, None).unwrap().marker);
+        fs::remove_file(upgrade_marker(&s)).unwrap();
+        // Backups prune to newest 3.
+        for i in 0..5 {
+            fs::write(s.state_dir.join(format!("backup-{i}.tar.gz")), "x").unwrap();
+            thread::sleep(Duration::from_millis(20));
+        }
+        prune_backups(&s, 3, None);
+        let left: Vec<_> = fs::read_dir(&s.state_dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("backup-"))
+            .collect();
+        assert_eq!(left.len(), 3);
+        assert!(s.state_dir.join("backup-4.tar.gz").exists());
+        assert!(!s.state_dir.join("backup-0.tar.gz").exists());
+        clear_upgrade_env();
+    }
+
 }
