@@ -1,0 +1,1 @@
+{"owrt-ctrl":{"description":"RustRouter owrt-ctrl status/confirm access (stage 2)","read":{"uci":["owrt-ctrl"]},"write":{"uci":["owrt-ctrl"]}}}
