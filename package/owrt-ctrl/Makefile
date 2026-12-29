@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# RustRouter stage 4 fix 0.4.1 (stages 1+2+3 kept + upgrade guard): owrt-ctrl, Rust control plane beside the official
+# RustRouter stage 5 0.5.0 (stages 1-4 kept + read-only full coverage): owrt-ctrl, Rust control plane beside the official
 # OpenWrt/ImmortalWrt base for Cudy TR3000 256MB v1 (512MB+256MB,
 # profile cudy_tr3000-256mb-v1). Kernel/drivers/procd/netifd/hostapd/
 # fw4/dnsmasq/ubus/sysupgrade stay official; Rust only orchestrates via
@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=owrt-ctrl
-PKG_VERSION:=0.4.1
+PKG_VERSION:=0.5.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
@@ -28,7 +28,7 @@ RUST_PREFER_DYNAMIC:=0
 define Package/owrt-ctrl
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 4)
+  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 5)
   URL:=https://github.com/lixiaoke6661/openwrt-tr3000-256mb
   DEPENDS:=$(RUST_PKG_DEPENDS)
 endef
@@ -45,6 +45,9 @@ define Package/owrt-ctrl/description
   Stage 4 adds the upgrade guard: sysupgrade only from the fixed
   /tmp/owrt-upgrade.bin path after size/board/sha256 checks and
   sysupgrade -T, with pre-upgrade snapshot + config backup.
+  Stage 5 adds read-only full coverage: token-gated GET
+  /api/net|wifi|dhcp|firewall|logs + panel cards + CLI, parsing
+  UCI/leases/route/iw/logread, secrets never emitted. LuCI kept.
   Does not replace netifd/hostapd/fw4/dnsmasq.
 endef
 
