@@ -1,4 +1,4 @@
-//! owrt-ctrl stage 7: transactional config engine (stage 1) + status
+//! owrt-ctrl stage 8: transactional config engine (stage 1) + status
 //! panel (stage 2) + controlled writes, beside the official OpenWrt
 //! base (kernel/drivers/procd/netifd/hostapd/fw4/dnsmasq/ubus/
 //! sysupgrade stay untouched). Rust only orchestrates via uci + init.d.
@@ -65,7 +65,20 @@
 //! /api/logs?limit=&filter=, expired leases filtered, firewall
 //! zones emit their network list, wifi stations scan every wlan*
 //! interface instead of hard-coded wlan0. LuCI still retained
-//! (stage 9 removes it).
+//! (stage 9 removes it). Stage 8 (0.8.0) fixes the six stage-7
+//! review items (WAN mode switch deletes stale fields incl. the
+//! PPPoE password, DHCP pool start+limit joint validation against
+//! current values/netmask, panel warnings for dangerous zone
+//! policies, port-forward duplicate-port + LAN-subnet checks and
+//! fwd_delete via !delsec, PPPoE password spaces / wifi_key trim /
+//! encryption-needs-key precondition, WAN-address necessary health
+//! condition with rollback on timeout) and adds the system surface
+//! beside LuCI: GET /api/services, /api/cron, /api/backup/list and
+//! POST /api/service (whitelist, no owrt-ctrl stop/disable, no
+//! network stop), /api/reboot (confirm + no pending), /api/backup
+//! (+ download, filename whitelist), /api/restore (tar entry
+//! validation, pre-restore snapshot, no pending) and /api/cron
+//! (preset daily-reboot toggle only, no arbitrary crontab).
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -99,6 +112,15 @@
 //!   OWRT_CTRL_IW_CMD       default: iw per wlan* iface in /proc/net/dev;
 //!                          empty = skip station list (stage 5)
 //!   OWRT_CTRL_LOG_CMD      default "logread -l <limit>"; empty = skip
+//!   OWRT_CTRL_WAN_WAIT_S   WAN address health wait, default 20 (stage 8)
+//!   OWRT_CTRL_WAN_IFACE    WAN device override (default UCI/eth1)
+//!   OWRT_CTRL_WAN_ADDR_CMD default "ip -4 addr show <wan device>"
+//!   OWRT_CTRL_INIT_DIR     default /etc/init.d (stage 8 services)
+//!   OWRT_CTRL_RC_DIR       default /etc/rc.d (stage 8 enabled check)
+//!   OWRT_CTRL_CRONTAB      default /etc/crontabs/root (stage 8)
+//!   OWRT_CTRL_TAR          default tar (stage 8 restore validation)
+//!   OWRT_CTRL_REBOOT_CMD   default reboot (stage 8)
+//!   OWRT_CTRL_REBOOT_DELAY_S default 2 (stage 8)
 
 use std::env;
 use std::fs;
@@ -485,7 +507,8 @@ fn reload_services(s: &Settings) -> Result<(), String> {
 // ---------- health probe ----------
 fn service_alive(name: &str) -> bool {
     // /proc/<pid>/comm scan; no pidof dependency.
-    if let Ok(rd) = fs::read_dir("/proc") {
+    let proc_dir = env::var("OWRT_CTRL_PROC_DIR").unwrap_or_else(|_| "/proc".into());
+    if let Ok(rd) = fs::read_dir(&proc_dir) {
         for e in rd.flatten() {
             if e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
                 if let Ok(comm) = fs::read_to_string(e.path().join("comm")) {
@@ -642,6 +665,55 @@ fn health_ok_expected(expected_lan_ip: Option<&str>) -> (bool, String) {
     (necessary_ok && soft_ok, notes.join(", "))
 }
 
+/// Stage 8 WAN necessary condition: after a WAN proto change the
+/// WAN device must actually carry an IPv4 address within
+/// OWRT_CTRL_WAN_WAIT_S (default 20s; PPPoE dialing can be slow,
+/// the panel says so). Timeout => health failure => immediate
+/// rollback, never the confirm window. `ip` missing/unusable
+/// degrades to a soft signal, explicitly noted.
+fn wan_address_check(s: &Settings) -> (bool, String) {
+    let wait_s: u64 = env::var("OWRT_CTRL_WAN_WAIT_S").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(20);
+    let device = env::var("OWRT_CTRL_WAN_IFACE").ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| uci_file(s, "network").and_then(|secs| secs.iter()
+            .find(|x| x.typ == "interface" && x.name.as_deref() == Some("wan"))
+            .and_then(|x| x.get("device").map(|v| v.to_string()))))
+        .unwrap_or_else(|| "eth1".into());
+    let cmd = env::var("OWRT_CTRL_WAN_ADDR_CMD")
+        .unwrap_or_else(|_| format!("ip -4 addr show {device}"));
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    if parts.is_empty() {
+        return (true, "wan address check skipped (empty command)".into());
+    }
+    let start = std::time::Instant::now();
+    loop {
+        match run_capture_timeout(parts[0], &parts[1..], cmd_timeout()) {
+            Ok(cap) if cap.success => {
+                let has = cap.stdout.lines().any(|l| {
+                    let t = l.trim();
+                    t.starts_with("inet ") && !t.contains("127.0.0.1")
+                });
+                if has {
+                    return (true, format!("wan {device} has IPv4 address"));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return (true, format!(
+                    "wan address check degraded ({} not installed): unverified",
+                    parts[0]));
+            }
+            Err(_) => {}
+        }
+        if start.elapsed() >= Duration::from_secs(wait_s) {
+            return (false, format!(
+                "wan {device} has no IPv4 address after {wait_s}s"));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// Extra seconds on the pending-intent deadline while apply is
 /// still running (snapshot/reload/health); replaced by the real
 /// confirm deadline before apply returns.
@@ -735,12 +807,23 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
     write_pending(s, &pending)?;
     let mut touched: Vec<String> = Vec::new();
     let mut expected_lan_ip: Option<String> = None;
+    let wan_changed = changes.iter()
+        .any(|c| c.starts_with("network.wan.proto="));
     let mut do_apply = || -> Result<(), String> {
         for ch in changes {
             // Stage 6 list ops (internal, whitelist-generated only):
             // "!del cfg.sec.key" (tolerate missing) and
             // "!addlist cfg.sec.key=value" for UCI list options
             // such as system.ntp.server. Plain changes stay set.
+            if let Some(target) = ch.strip_prefix("!delsec ") {
+                // Stage 8: delete a whole named section (fwd_delete).
+                // Whitelist-generated only; missing section is an
+                // error here (parse already verified it exists).
+                run_cmd(&s.uci, &["delete", target])?;
+                let cfg = target.split('.').next().unwrap_or("").to_string();
+                if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
+                continue;
+            }
             if let Some(target) = ch.strip_prefix("!del ") {
                 let _ = run_cmd(&s.uci, &["delete", target]);
                 let cfg = target.split('.').next().unwrap_or("").to_string();
@@ -789,7 +872,12 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
         let _ = rollback_locked(s);
         return Err(format!("apply failed, rolled back: {e}"));
     }
-    let (ok, why) = health_ok_expected(expected_lan_ip.as_deref());
+    let (mut ok, mut why) = health_ok_expected(expected_lan_ip.as_deref());
+    if ok && wan_changed {
+        let (wan_ok, wan_why) = wan_address_check(s);
+        why = format!("{why}; {wan_why}");
+        ok = wan_ok;
+    }
     if !ok {
         let _ = rollback_locked(s);
         return Err(format!("health probe failed after apply ({why}), rolled back"));
@@ -958,7 +1046,7 @@ fn status_json(s: &Settings) -> String {
             uptime_now().map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(0)),
         None => "null".to_string(),
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
         ok, esc(&why), pending, upgrade_json(s))
 }
 
@@ -1059,7 +1147,7 @@ fn system_json(s: &Settings) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"service\":\"owrt-ctrl\",\"stage\":7,\"uptime_seconds\":{},\
+        "{{\"service\":\"owrt-ctrl\",\"stage\":8,\"uptime_seconds\":{},\
          \"loadavg\":{load_json},\
          \"memory\":{{\"total_kb\":{},\"free_kb\":{},\"available_kb\":{}}},\
          \"disk\":{disk_json},\"interfaces\":[{ifaces_json}],\
@@ -1287,7 +1375,7 @@ fn net_json(s: &Settings) -> String {
         .map(|(n, rx, tx)| format!(
             "{{\"name\":\"{}\",\"rx_bytes\":{rx},\"tx_bytes\":{tx}}}", esc(n)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
         secs.is_some(), jstr(gateway.as_deref()))
 }
 
@@ -1342,7 +1430,7 @@ fn wifi_json(s: &Settings) -> String {
         esc(&st.mac), esc(iface), jnum(st.signal_dbm), jnum(st.rx_mbit),
         jnum(st.tx_mbit), jnum(st.connected_seconds)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
         secs.is_some(), stations_available)
 }
 
@@ -1372,7 +1460,7 @@ fn dhcp_json(s: &Settings) -> String {
         "{{\"expiry\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"hostname\":\"{}\"}}",
         l.expiry, esc(&l.mac), esc(&l.ip), esc(&l.hostname)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
         secs.is_some(), leases_text.is_some())
 }
 
@@ -1388,7 +1476,7 @@ fn firewall_json(s: &Settings) -> String {
                 })
             .collect::<Vec<_>>().join(",")).unwrap_or_default()
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
         secs.is_some(),
         pick("defaults", &["input", "output", "forward", "syn_flood"]),
         // Stage 7 fix: zones also emit their network list.
@@ -1428,7 +1516,7 @@ fn logs_json_query(query: &str) -> String {
     }
     let lines_json = lines.iter()
         .map(|l| format!("\"{}\"", esc(l))).collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"limit\":{},\"lines\":[{lines_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"limit\":{},\"lines\":[{lines_json}]}}",
         text.is_some(), limit)
 }
 fn logs_json() -> String { logs_json_query("") }
@@ -1479,7 +1567,7 @@ const APPLY_ALLOWED: &str = "hostname, lan_ip, lan_netmask, ssid, timezone, \
     lease_name+lease_mac+lease_ip (group), \
     wan_ip+wan_netmask+wan_gateway[+wan_dns] (static group), \
     wan_username+wan_password (pppoe group), \
-    fwd_name+fwd_src_dport+fwd_dest_ip+fwd_dest_port+fwd_proto (group)";
+    fwd_name+fwd_src_dport+fwd_dest_ip+fwd_dest_port+fwd_proto (group), fwd_delete";
 
 fn validate_zonename(v: &str) -> Result<(), String> {
     if v.is_empty() || v.len() > 64 {
@@ -1605,6 +1693,9 @@ fn validate_wifi_key(v: &str) -> Result<(), String> {
     if !v.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
         return Err("wifi_key must be printable ASCII".into());
     }
+    if v.starts_with(' ') || v.ends_with(' ') {
+        return Err("wifi_key must not start or end with a space".into());
+    }
     Ok(())
 }
 fn validate_mac(v: &str) -> Result<String, String> {
@@ -1674,6 +1765,8 @@ fn wan_static_changes(ip: &str, mask: &str, gw: &str, dns: Option<&str>)
     }
     let mut out = vec![
         "network.wan.proto=static".into(),
+        "!del network.wan.username".into(),
+        "!del network.wan.password".into(),
         format!("network.wan.ipaddr={ip}"),
         format!("network.wan.netmask={mask}"),
         format!("network.wan.gateway={gw}"),
@@ -1694,11 +1787,16 @@ fn wan_pppoe_changes(user: &str, pass: &str) -> Result<Vec<String>, String> {
         return Err("wan_username invalid (1-64 chars: letters/digits/@ . - _ #)".into());
     }
     if pass.is_empty() || pass.len() > 64
-        || !pass.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return Err("wan_password must be 1-64 printable ASCII, no spaces".into());
+        || !pass.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        || pass.starts_with(' ') || pass.ends_with(' ') {
+        return Err("wan_password must be 1-64 printable ASCII, no leading/trailing space".into());
     }
     Ok(vec![
         "network.wan.proto=pppoe".into(),
+        "!del network.wan.ipaddr".into(),
+        "!del network.wan.netmask".into(),
+        "!del network.wan.gateway".into(),
+        "!del network.wan.dns".into(),
         format!("network.wan.username={user}"),
         format!("network.wan.password={pass}"),
     ])
@@ -1787,7 +1885,13 @@ fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
             if value != "dhcp" {
                 return Err("wan_proto alone only accepts dhcp; static/pppoe                             need their field groups".into());
             }
-            vec!["network.wan.proto=dhcp".into()]
+            vec!["network.wan.proto=dhcp".into(),
+                 "!del network.wan.ipaddr".into(),
+                 "!del network.wan.netmask".into(),
+                 "!del network.wan.gateway".into(),
+                 "!del network.wan.dns".into(),
+                 "!del network.wan.username".into(),
+                 "!del network.wan.password".into()]
         }
         "zone_lan_input" | "zone_lan_output" | "zone_lan_forward"
         | "zone_wan_input" | "zone_wan_output" | "zone_wan_forward" => {
@@ -1851,10 +1955,65 @@ fn url_decode(s: &str) -> Result<String, String> {
     }
     String::from_utf8(out).map_err(|_| "form value is not valid UTF-8".to_string())
 }
+/// Current-config snapshot for stage 8 cross-field validation
+/// (DHCP pool joint check, forward duplicate/subnet check,
+/// encryption-needs-key, fwd_delete existence). Read from UCI
+/// files before any transaction starts; unreadable files degrade
+/// to defaults / explicit refusal where existence must be proven.
+#[derive(Default)]
+struct ApplyCtx {
+    dhcp_start: Option<u32>,
+    dhcp_limit: Option<u32>,
+    lan_ip: Option<std::net::Ipv4Addr>,
+    lan_mask: Option<std::net::Ipv4Addr>,
+    redirects: Vec<UciSection>,
+    firewall_available: bool,
+    wifi_key_present: bool,
+}
+fn apply_ctx(s: &Settings) -> ApplyCtx {
+    let mut ctx = ApplyCtx::default();
+    if let Some(secs) = uci_file(s, "dhcp") {
+        if let Some(lan) = secs.iter()
+            .find(|x| x.typ == "dhcp" && x.name.as_deref() == Some("lan")) {
+            ctx.dhcp_start = lan.get("start").and_then(|v| v.parse().ok());
+            ctx.dhcp_limit = lan.get("limit").and_then(|v| v.parse().ok());
+        }
+    }
+    if let Some(secs) = uci_file(s, "network") {
+        if let Some(lan) = secs.iter()
+            .find(|x| x.typ == "interface" && x.name.as_deref() == Some("lan")) {
+            ctx.lan_ip = lan.get("ipaddr").and_then(|v| v.parse().ok());
+            ctx.lan_mask = lan.get("netmask").and_then(|v| v.parse().ok());
+        }
+    }
+    if let Some(secs) = uci_file(s, "firewall") {
+        ctx.firewall_available = true;
+        ctx.redirects = secs.into_iter()
+            .filter(|x| x.typ == "redirect").collect();
+    }
+    if let Some(secs) = uci_file(s, "wireless") {
+        ctx.wifi_key_present = secs.iter()
+            .filter(|x| x.typ == "wifi-iface")
+            .any(|x| x.get("key").map(|v| !v.is_empty()).unwrap_or(false));
+    }
+    ctx
+}
 /// Parse an application/x-www-form-urlencoded body into validated
 /// UCI changes. Empty body, unknown/duplicate keys and invalid
 /// values are all rejected here, before any transaction starts.
+#[cfg(test)]
 fn parse_apply_body(body: &str) -> Result<Vec<String>, String> {
+    // Test-only entry without current config: assume a wifi key
+    // exists (encryption precondition is covered via settings).
+    let ctx = ApplyCtx { wifi_key_present: true, ..Default::default() };
+    parse_apply_body_ctx(&ctx, body)
+}
+fn parse_apply_body_settings(s: &Settings, body: &str)
+    -> Result<Vec<String>, String> {
+    parse_apply_body_ctx(&apply_ctx(s), body)
+}
+fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
+    -> Result<Vec<String>, String> {
     let mut fields: Vec<(String, String)> = Vec::new();
     for pair in body.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=')
@@ -1898,6 +2057,75 @@ fn parse_apply_body(body: &str) -> Result<Vec<String>, String> {
     if wan_modes > 1 {
         return Err("choose one WAN mode: wan_proto=dhcp, static group,                     or pppoe group".into());
     }
+    // ---- stage 8 cross-field validation (still pre-transaction) ----
+    if get("dhcp_start").is_some() || get("dhcp_limit").is_some() {
+        let start: u32 = match get("dhcp_start") {
+            Some(v) => v.parse()
+                .map_err(|_| format!("dhcp_start {v:?} invalid"))?,
+            None => ctx.dhcp_start.unwrap_or(100),
+        };
+        let limit: u32 = match get("dhcp_limit") {
+            Some(v) => v.parse()
+                .map_err(|_| format!("dhcp_limit {v:?} invalid"))?,
+            None => ctx.dhcp_limit.unwrap_or(150),
+        };
+        let mask = match get("lan_netmask") {
+            Some(v) => validate_netmask(v)?,
+            None => ctx.lan_mask
+                .unwrap_or(std::net::Ipv4Addr::new(255, 255, 255, 0)),
+        };
+        let ones = u32::from(mask).count_ones();
+        let host_max: u64 = (1u64 << (32 - ones)) - 2;
+        if start as u64 + limit as u64 > host_max {
+            return Err(format!(
+                "dhcp pool start {start} + limit {limit} exceeds LAN subnet                  host range (max {host_max}); shrink start or limit"));
+        }
+    }
+    if get("wifi_encryption").is_some() && get("wifi_key").is_none()
+        && !ctx.wifi_key_present {
+        return Err("wifi_encryption needs an existing wifi key or                     wifi_key in the same apply".into());
+    }
+    if fwd_given == 5 {
+        let name = get("fwd_name").unwrap();
+        let proto = get("fwd_proto").unwrap();
+        let sport = validate_port(get("fwd_src_dport").unwrap(),
+                                  "fwd_src_dport")?;
+        let sec_name = format!("fwd_{}", name.replace('-', "_"));
+        let overlaps = |a: &str, b: &str| a == "tcpudp" || b == "tcpudp" || a == b;
+        for r in &ctx.redirects {
+            if r.name.as_deref() == Some(sec_name.as_str())
+                || r.get("name") == Some(name) { continue; }
+            let rproto = r.get("proto").unwrap_or("tcpudp");
+            let rport: Option<u16> = r.get("src_dport")
+                .and_then(|v| v.parse().ok());
+            if rport == Some(sport) && overlaps(proto, rproto) {
+                return Err(format!(
+                    "port forward {proto}/{sport} already used by another                      redirect; pick a different external port"));
+            }
+        }
+        if let (Some(lan), Some(mask)) = (ctx.lan_ip, ctx.lan_mask) {
+            let dest = validate_ipv4(get("fwd_dest_ip").unwrap(),
+                                     "fwd_dest_ip")?;
+            if u32::from(dest) & u32::from(mask)
+                != u32::from(lan) & u32::from(mask) {
+                return Err("fwd_dest_ip is not in the LAN subnet".into());
+            }
+        }
+    }
+    if let Some(name) = get("fwd_delete") {
+        validate_hostname(name)?;
+        if fwd_given == 5 && get("fwd_name") == Some(name) {
+            return Err("cannot add and delete the same forward".into());
+        }
+        if !ctx.firewall_available {
+            return Err("firewall config unreadable; refusing fwd_delete".into());
+        }
+        let sec_name = format!("fwd_{}", name.replace('-', "_"));
+        if !ctx.redirects.iter()
+            .any(|r| r.name.as_deref() == Some(sec_name.as_str())) {
+            return Err(format!("port forward {name:?} not found"));
+        }
+    }
     let mut changes = Vec::new();
     let mut done: Vec<&str> = Vec::new();
     for (key, value) in &fields {
@@ -1906,8 +2134,15 @@ fn parse_apply_body(body: &str) -> Result<Vec<String>, String> {
                              | "wan_gateway" | "wan_dns") { Some("static") }
             else if matches!(key.as_str(), "wan_username" | "wan_password") {
                 Some("pppoe") }
-            else if key.starts_with("fwd_") { Some("fwd") }
+            else if matches!(key.as_str(), "fwd_name" | "fwd_src_dport"
+                             | "fwd_dest_ip" | "fwd_dest_port" | "fwd_proto") {
+                Some("fwd") }
             else { None };
+        if key == "fwd_delete" {
+            changes.push(format!("!delsec firewall.fwd_{}",
+                                 value.replace('-', "_")));
+            continue;
+        }
         match grp {
             Some(g) => {
                 if done.contains(&g) { continue; }
@@ -2293,7 +2528,380 @@ impl Sha256 {
     }
 }
 
-// Embedded panel (stage 7 UI): structured cards/tables rendered
+// ---------- stage 8: system surface ----------
+// Beside LuCI's system pages. Read-only endpoints are token-gated
+// like stage 5; writes are POST + write_gate. Config writes still
+// go through the transaction (apply); service/reboot/backup/
+// restore/cron are non-UCI actions with their own guards (white-
+// lists, confirm, pending refusal, pre-restore snapshot). No
+// arbitrary crontab editing, file browsing, opkg or user/password
+// management in this stage.
+const SERVICE_WHITELIST: &[&str] = &[
+    "network", "firewall", "dnsmasq", "sysntpd", "dropbear",
+    "owrt-ctrl", "uhttpd",
+];
+fn init_dir() -> PathBuf {
+    PathBuf::from(env::var("OWRT_CTRL_INIT_DIR")
+        .unwrap_or_else(|_| "/etc/init.d".into()))
+}
+fn service_proc_name(name: &str) -> &str {
+    // init script name -> /proc comm name where they differ.
+    match name { "network" => "netifd", other => other }
+}
+fn service_enabled(name: &str) -> bool {
+    let rc = env::var("OWRT_CTRL_RC_DIR")
+        .unwrap_or_else(|_| "/etc/rc.d".into());
+    match fs::read_dir(&rc) {
+        Ok(rd) => rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.len() > name.len() && n.starts_with('S')
+                && n.ends_with(name)
+                && n[1..n.len() - name.len()]
+                    .chars().all(|c| c.is_ascii_digit())
+        }),
+        Err(_) => false,
+    }
+}
+fn services_json(_s: &Settings) -> String {
+    let items: Vec<String> = SERVICE_WHITELIST.iter().map(|name| format!(
+        "{{\"name\":\"{name}\",\"running\":{},\"enabled\":{}}}",
+        service_alive(service_proc_name(name)), service_enabled(name)))
+        .collect();
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"services\":[{}]}}",
+            items.join(","))
+}
+fn crontab_path() -> PathBuf {
+    PathBuf::from(env::var("OWRT_CTRL_CRONTAB")
+        .unwrap_or_else(|_| "/etc/crontabs/root".into()))
+}
+/// Parse crontab text into (schedule, command) rows; comments and
+/// blank lines skipped, commands redacted like log lines.
+fn parse_cron(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') { continue; }
+        if let Some(rest) = t.strip_prefix('@') {
+            let mut it = rest.splitn(2, char::is_whitespace);
+            let sched = format!("@{}", it.next().unwrap_or(""));
+            let cmd = it.next().unwrap_or("").trim();
+            out.push((sched, redact_log_line(cmd)));
+            continue;
+        }
+        let parts: Vec<&str> = t.splitn(6, char::is_whitespace)
+            .filter(|p| !p.is_empty()).collect();
+        if parts.len() == 6 {
+            out.push((parts[..5].join(" "),
+                      redact_log_line(parts[5].trim())));
+        } else {
+            out.push((String::new(), redact_log_line(t)));
+        }
+    }
+    out
+}
+fn cron_json() -> String {
+    match fs::read_to_string(crontab_path()) {
+        Ok(text) => {
+            let rows: Vec<String> = parse_cron(&text).iter().map(|(sch, cmd)|
+                format!("{{\"schedule\":\"{}\",\"command\":\"{}\"}}",
+                        esc(sch), esc(cmd))).collect();
+            let daily = text.lines()
+                .find(|l| l.contains("# owrt-ctrl:daily-reboot"))
+                .map(|l| {
+                    let p: Vec<&str> = l.split_whitespace().collect();
+                    if p.len() >= 2 {
+                        format!("{:02}:{:02}",
+                                p[1].parse::<u32>().unwrap_or(0),
+                                p[0].parse::<u32>().unwrap_or(0))
+                    } else { String::new() }
+                }).filter(|v| !v.is_empty());
+            format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":true,\
+                     \"daily_reboot\":{},\"entries\":[{}]}}",
+                    jstr(daily.as_deref()), rows.join(","))
+        }
+        Err(_) => "{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":false,\
+                    \"daily_reboot\":null,\"entries\":[]}".into(),
+    }
+}
+fn backups_dir(s: &Settings) -> PathBuf { s.state_dir.join("backups") }
+/// Backup filenames are server-generated only: backup-<epoch>.tar.gz.
+/// Anything else (path traversal included) is refused.
+fn backup_name_ok(name: &str) -> bool {
+    match name.strip_prefix("backup-")
+        .and_then(|r| r.strip_suffix(".tar.gz")) {
+        Some(digits) => !digits.is_empty() && digits.len() <= 20
+            && digits.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+fn list_backups(s: &Settings) -> Vec<(String, u64, u64)> {
+    let mut out: Vec<(String, u64, u64)> = match fs::read_dir(backups_dir(s)) {
+        Ok(rd) => rd.flatten().filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !backup_name_ok(&name) { return None; }
+            let m = e.metadata().ok()?;
+            if !m.is_file() { return None; }
+            let mtime = m.modified().ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()).unwrap_or(0);
+            Some((name, m.len(), mtime))
+        }).collect(),
+        Err(_) => Vec::new(),
+    };
+    out.sort_by(|a, b| b.2.cmp(&a.2).then(b.0.cmp(&a.0)));
+    out
+}
+fn backup_list_json(s: &Settings) -> String {
+    let rows: Vec<String> = list_backups(s).iter().map(|(n, size, mtime)|
+        format!("{{\"name\":\"{}\",\"size\":{size},\"mtime\":{mtime}}}", esc(n)))
+        .collect();
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"backups\":[{}]}}",
+            rows.join(","))
+}
+fn prune_backup_dir(s: &Settings, keep: usize, protect: Option<&str>) {
+    let mut files = list_backups(s); // newest first
+    files.reverse(); // oldest first
+    let mut excess = files.len().saturating_sub(keep);
+    for (name, _, _) in &files {
+        if excess == 0 { break; }
+        if protect == Some(name.as_str()) { continue; }
+        if fs::remove_file(backups_dir(s).join(name)).is_ok() {
+            eprintln!("owrt-ctrl: pruned old config backup {name}");
+            excess -= 1;
+        }
+    }
+}
+fn parse_form(body: &str) -> Result<Vec<(String, String)>, String> {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for pair in body.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=')
+            .ok_or_else(|| "bad form field, want key=value".to_string())?;
+        let key = url_decode(k)?;
+        let value = url_decode(v)?;
+        if fields.iter().any(|(k, _)| *k == key) {
+            return Err(format!("duplicate key {key:?}"));
+        }
+        fields.push((key, value));
+    }
+    Ok(fields)
+}
+fn form_get<'a>(fields: &'a [(String, String)], key: &str)
+    -> Option<&'a str> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+/// POST /api/service: whitelist init.d control. owrt-ctrl cannot
+/// stop/disable itself (self-lock), network cannot stop (locks the
+/// management plane; restart only). Not a config transaction --
+/// no UCI change, no auto-recovery; the panel warns accordingly.
+fn service_action(s: &Settings, body: &str) -> Result<String, String> {
+    let fields = parse_form(body)?;
+    let name = form_get(&fields, "service")
+        .ok_or("service field required")?;
+    let action = form_get(&fields, "action")
+        .ok_or("action field required")?;
+    if !SERVICE_WHITELIST.contains(&name) {
+        return Err(format!("service {name:?} not in whitelist"));
+    }
+    if !matches!(action, "start" | "stop" | "restart" | "enable" | "disable") {
+        return Err("action must be start, stop, restart, enable or disable".into());
+    }
+    if name == "owrt-ctrl" && matches!(action, "stop" | "disable") {
+        return Err("refusing to stop/disable owrt-ctrl itself (self-lock)".into());
+    }
+    if name == "network" && action == "stop" {
+        return Err("refusing to stop network (locks management plane); use restart".into());
+    }
+    let _guard = lock_state(s)?;
+    let script = init_dir().join(name);
+    let script = script.display().to_string();
+    run_cmd_timeout(&script, &[action], Duration::from_secs(30))
+        .map_err(|e| format!("service {name} {action} failed: {e}"))?;
+    eprintln!("owrt-ctrl: service {name} {action} via panel/CLI");
+    Ok(format!("{{\"service\":\"{}\",\"action\":\"{}\",\"done\":true}}",
+               esc(name), esc(action)))
+}
+/// POST /api/reboot: explicit confirm, no pending transaction.
+/// Response goes out first; reboot runs detached after a delay.
+fn reboot_action(s: &Settings, body: &str) -> Result<String, String> {
+    let fields = parse_form(body)?;
+    if form_get(&fields, "confirm") != Some("yes") {
+        return Err("reboot needs confirm=yes".into());
+    }
+    let _guard = lock_state(s)?;
+    if read_pending(s).is_some() {
+        return Err("a config transaction is pending; confirm or rollback before reboot".into());
+    }
+    let delay: u64 = env::var("OWRT_CTRL_REBOOT_DELAY_S").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(2);
+    let cmd = env::var("OWRT_CTRL_REBOOT_CMD")
+        .unwrap_or_else(|_| "reboot".into());
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(delay));
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        if !parts.is_empty() {
+            let _ = run_cmd(parts[0], &parts[1..]);
+        }
+    });
+    Ok(format!("{{\"rebooting\":true,\"delay_seconds\":{delay}}}"))
+}
+/// POST /api/backup: sysupgrade -b into state_dir/backups, keep 5.
+/// The archive contains wifi/PPPoE passwords; download is a
+/// separate token-gated, filename-whitelisted endpoint.
+fn backup_create(s: &Settings) -> Result<String, String> {
+    let _guard = lock_state(s)?;
+    ensure_state_dir(s)?;
+    let dir = backups_dir(s);
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let mut epoch = now_epoch();
+    let (name, path) = loop {
+        let name = format!("backup-{epoch}.tar.gz");
+        let path = dir.join(&name);
+        if !path.exists() { break (name, path); }
+        epoch += 1;
+    };
+    let arg = path.display().to_string();
+    run_cmd(&sysupgrade_bin(), &["-b", &arg])
+        .map_err(|e| format!("config backup (sysupgrade -b) failed: {e}"))?;
+    let size = match fs::metadata(&path) {
+        Ok(m) if m.is_file() && m.len() > 0 => m.len(),
+        _ => return Err("config backup missing/empty".into()),
+    };
+    prune_backup_dir(s, 5, Some(&name));
+    Ok(format!("{{\"name\":\"{}\",\"size\":{size}}}", esc(&name)))
+}
+fn backup_download(s: &Settings, name: &str)
+    -> Result<(String, Vec<u8>), String> {
+    if !backup_name_ok(name) {
+        return Err("invalid backup name".into());
+    }
+    let path = backups_dir(s).join(name);
+    let bytes = fs::read(&path)
+        .map_err(|_| format!("backup {name:?} not found"))?;
+    Ok((name.to_string(), bytes))
+}
+/// Restore archive entries must be relative, contain no `..`
+/// component, and include etc/config/ payload. Anything else is
+/// refused before sysupgrade -r ever sees the file.
+fn validate_tar_entries(listing: &str) -> Result<(), String> {
+    let mut has_config = false;
+    for line in listing.lines() {
+        let entry = line.trim();
+        if entry.is_empty() { continue; }
+        if entry.starts_with('/') {
+            return Err(format!("restore archive has absolute path {entry:?}"));
+        }
+        let norm = entry.strip_prefix("./").unwrap_or(entry);
+        if norm.split('/').any(|c| c == "..") {
+            return Err(format!("restore archive has .. entry {entry:?}"));
+        }
+        if norm.starts_with("etc/config/") && norm.len() > "etc/config/".len() {
+            has_config = true;
+        }
+    }
+    if !has_config {
+        return Err("restore archive has no etc/config/ entries".into());
+    }
+    Ok(())
+}
+/// POST /api/restore: highest-risk system action. Validates the
+/// archive, snapshots current config first (manual rollback point
+/// via rollback-latest), refuses while pending, then sysupgrade -r
+/// + reload. No 60s confirm: full-replace semantics differ.
+fn restore_backup(s: &Settings, body: &str) -> Result<String, String> {
+    let fields = parse_form(body)?;
+    let name = form_get(&fields, "name").ok_or("name field required")?;
+    if form_get(&fields, "confirm") != Some("yes") {
+        return Err("restore needs confirm=yes".into());
+    }
+    if !backup_name_ok(name) {
+        return Err("invalid backup name".into());
+    }
+    let _guard = lock_state(s)?;
+    if read_pending(s).is_some() {
+        return Err("a config transaction is pending; confirm or rollback before restore".into());
+    }
+    let path = backups_dir(s).join(name);
+    if !path.is_file() {
+        return Err(format!("backup {name:?} not found"));
+    }
+    let tar = env::var("OWRT_CTRL_TAR").unwrap_or_else(|_| "tar".into());
+    let arg = path.display().to_string();
+    let cap = run_capture_timeout(&tar, &["-tzf", &arg],
+                                  Duration::from_secs(30))
+        .map_err(|e| format!("list restore archive failed: {e}"))?;
+    if !cap.success {
+        return Err(format!("restore archive unreadable: {}",
+                           cap.stderr.trim()));
+    }
+    validate_tar_entries(&cap.stdout)?;
+    let snap = snapshot(s, "pre-restore")?;
+    run_cmd(&sysupgrade_bin(), &["-r", &arg])
+        .map_err(|e| format!("restore (sysupgrade -r) failed: {e}"))?;
+    reload_services(s)?;
+    Ok(format!("{{\"restored\":\"{}\",\"snapshot\":\"{}\"}}",
+               esc(name), esc(&snap.display().to_string())))
+}
+/// POST /api/cron: preset daily-reboot toggle only. Arbitrary
+/// crontab editing is arbitrary code execution and stays out.
+/// Writes are .bak + atomic rename; other lines untouched.
+fn cron_set(s: &Settings, body: &str) -> Result<String, String> {
+    let fields = parse_form(body)?;
+    let value = form_get(&fields, "cron_reboot_daily")
+        .ok_or("cron_reboot_daily field required (HH:MM or off)")?;
+    let new_line = if value == "off" {
+        None
+    } else {
+        let (h, m) = value.split_once(':')
+            .ok_or("cron_reboot_daily must be HH:MM or off")?;
+        let h: u32 = h.parse()
+            .map_err(|_| "cron_reboot_daily must be HH:MM or off".to_string())?;
+        let m: u32 = m.parse()
+            .map_err(|_| "cron_reboot_daily must be HH:MM or off".to_string())?;
+        if h > 23 || m > 59 || h.to_string().len() > 2 || m.to_string().len() > 2 {
+            return Err("cron_reboot_daily must be HH:MM or off".into());
+        }
+        Some(format!("{m} {h} * * * /sbin/reboot # owrt-ctrl:daily-reboot"))
+    };
+    let _guard = lock_state(s)?;
+    let path = crontab_path();
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines()
+        .filter(|l| !l.contains("# owrt-ctrl:daily-reboot"))
+        .map(|l| l.to_string()).collect();
+    if let Some(line) = &new_line { lines.push(line.clone()); }
+    let mut content = lines.join("\n");
+    if !content.is_empty() { content.push('\n'); }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    if path.exists() {
+        let bak = PathBuf::from(format!("{}.bak", path.display()));
+        fs::copy(&path, &bak)
+            .map_err(|e| format!("backup crontab: {e}"))?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp-{}", path.display(),
+                                    std::process::id()));
+    {
+        let mut f = fs::OpenOptions::new().write(true).create(true)
+            .truncate(true).mode(0o600).open(&tmp)
+            .map_err(|e| format!("write crontab tmp: {e}"))?;
+        f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("install crontab: {e}"))?;
+    let cron_init = init_dir().join("cron");
+    if cron_init.exists() {
+        let script = cron_init.display().to_string();
+        run_cmd_timeout(&script, &["restart"], Duration::from_secs(30))
+            .map_err(|e| format!("crontab written but cron restart failed: {e}"))?;
+    }
+    Ok(format!("{{\"daily_reboot\":{}}}",
+               jstr(new_line.as_ref().map(|_| value))))
+}
+
+// Embedded panel (stage 8 UI): structured cards/tables rendered
 // with textContent/createElement only (no HTML string injection),
 // light/dark via prefers-color-scheme, responsive grid. The form
 // only POSTs whitelisted fields to /api/apply; secrets are
@@ -2302,7 +2910,7 @@ impl Sha256 {
 const PANEL_HTML: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>owrt-ctrl 状态面板（阶段7）</title>
+<title>owrt-ctrl 状态面板（阶段8）</title>
 <style>
 :root{--bg:#f4f6f8;--card:#fff;--text:#1a1d21;--muted:#6b7280;--border:#e2e6ea;
 --accent:#16794c;--accent-text:#fff;--danger:#b3261e;--warn:#9a6a00;--ok:#16794c;
@@ -2352,7 +2960,7 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 </style></head>
 <body><div class="wrap">
 <header><span class="dot" id="health_dot"></span>
-<h1>owrt-ctrl 状态面板</h1><span class="sub">阶段7 · 网络写 + 只读全覆盖 + 升级守卫（LuCI 保留）</span></header>
+<h1>owrt-ctrl 状态面板</h1><span class="sub">阶段8 · 系统面 + 网络写 + 只读全覆盖 + 升级守卫（LuCI 保留）</span></header>
 <div id="pending_box" style="display:none">
 <p class="warn" id="pending_text" style="margin:0"></p>
 <button id="btn_confirm">确认保留</button>
@@ -2366,7 +2974,13 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 <div class="card"><h2>DHCP / 租约 <span class="tag">只读</span></h2><div id="ro_dhcp">加载中…</div></div>
 <div class="card"><h2>防火墙 <span class="tag">只读</span></h2><div id="ro_firewall">加载中…</div></div>
 </div>
-<div class="card" style="margin-top:12px"><h2>系统日志 <span class="tag">最近100行</span></h2><pre id="ro_logs">加载中…</pre></div>
+<div class="card" style="margin-top:12px"><h2>系统日志 <span class="tag">可过滤</span></h2>
+<div class="row3"><div><label>级别过滤</label>
+<select id="log_filter"><option value="">全部</option><option value="err">err</option><option value="warn">warn</option></select></div>
+<div><label>自动刷新</label>
+<select id="log_auto"><option value="1">开</option><option value="0">关</option></select></div>
+<div><button id="btn_logs_refresh" type="button">刷新日志</button></div></div>
+<pre id="ro_logs" style="margin-top:10px">加载中…</pre></div>
 <div class="card"><h2>设置 <span class="tag">只填要改的项，应用后60秒内确认</span></h2>
 <fieldset><legend>系统</legend>
 <div class="row"><div><label>主机名 hostname</label>
@@ -2427,6 +3041,8 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 <option value="tcpudp">tcp+udp</option></select></div>
 <div class="row" style="margin-top:8px"><input id="f_fwd_dest_ip" maxlength="15" placeholder="内网 IP">
 <input id="f_fwd_dest_port" maxlength="5" placeholder="内网端口"></div>
+<label>删除已有转发（填名称，单独应用，走护栏可回滚）</label>
+<input id="f_fwd_delete" maxlength="63" placeholder="要删除的转发名称">
 </fieldset>
 <fieldset><legend>防火墙区域策略（慎改 WAN 入站，改错可能暴露路由器）</legend>
 <div class="row3"><div><label>LAN 入站</label>
@@ -2446,6 +3062,19 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 <input id="f_token" type="password" placeholder="粘贴令牌">
 <button id="btn_apply">应用（60 秒内需确认）</button>
 <p id="msg"></p>
+</div>
+<div class="card"><h2>系统 <span class="tag">服务 / 备份 / 重启 / 定时</span></h2>
+<p class="k">服务启停不走配置事务、没有自动恢复：误停 dnsmasq/firewall 会影响网络，靠手动启动或重启恢复。备份文件含 WiFi/PPPoE 密码，下载后妥善保管。恢复是全量替换配置，恢复前会自动快照当前配置。</p>
+<div id="sys_services">加载中…</div>
+<div class="row" style="margin-top:10px">
+<div><button id="btn_backup" type="button">创建配置备份</button></div>
+<div><button id="btn_reboot" type="button" class="danger">重启路由器</button></div></div>
+<div id="sys_backups" style="margin-top:8px">备份列表加载中…</div>
+<label>每日自动重启（HH:MM，留空点关闭则取消）</label>
+<div class="row3"><input id="f_cron_reboot" maxlength="5" placeholder="例如 04:30">
+<button id="btn_cron_set" type="button">设置</button>
+<button id="btn_cron_off" type="button">关闭</button></div>
+<p id="sys_msg"></p>
 </div>
 <div class="card"><h2>固件升级 <span class="tag">守卫</span></h2>
 <p class="k">先把固件传到路由器固定路径：scp 固件.bin root@路由器:/tmp/owrt-upgrade.bin<br>
@@ -2494,7 +3123,7 @@ const FIELDS=["hostname","lan_ip","ssid","timezone","ntp_server","wifi_channel",
 "wifi_txpower","wifi_encryption","wifi_key","lease_name","lease_mac","lease_ip",
 "lan_netmask","dhcp_start","dhcp_limit","dhcp_leasetime","wan_proto","wan_ip",
 "wan_netmask","wan_gateway","wan_dns","wan_username","wan_password","fwd_name",
-"fwd_src_dport","fwd_dest_ip","fwd_dest_port","fwd_proto","zone_lan_input",
+"fwd_src_dport","fwd_dest_ip","fwd_dest_port","fwd_proto","fwd_delete","zone_lan_input",
 "zone_lan_output","zone_lan_forward","zone_wan_input","zone_wan_output","zone_wan_forward"];
 $("btn_apply").onclick=async()=>{
  const p=new URLSearchParams();
@@ -2503,6 +3132,14 @@ $("btn_apply").onclick=async()=>{
   if(v)p.set(k,v);
  }
  if(![...p.keys()].length){setMsg("msg","warn","至少填一项");return;}
+ const warns=[];
+ const zl=$("f_zone_lan_input").value,zw=$("f_zone_wan_input").value;
+ if(zl==="DROP"||zl==="REJECT")warns.push("LAN 入站改成 "+zl+" 会锁住管理面：你将无法点确认，60 秒后自动回滚。");
+ if(zw==="ACCEPT")warns.push("WAN 入站改成 ACCEPT 会把路由器管理面暴露到外网，风险很高。");
+ if(p.has("wan_proto")||p.has("wan_ip")||p.has("wan_username"))
+  warns.push("改 WAN 上网方式：应用后会等最多 20 秒确认 WAN 拿到 IP，PPPoE 拨号慢可能超时自动回滚；改错断网，60 秒未确认自动恢复。");
+ if(p.has("fwd_delete"))warns.push("将删除端口转发 "+p.get("fwd_delete")+"，60 秒内不确认自动恢复。");
+ if(warns.length&&!confirm(warns.join("\n\n")+"\n\n确认继续？"))return;
  try{
   const d=await post("/api/apply",p.toString());
   $("f_wifi_key").value="";$("f_wan_password").value="";
@@ -2608,12 +3245,121 @@ function renderFirewall(d){const box=$("ro_firewall");box.replaceChildren();
     r.enabled==="0"?"禁用":"启用"])));}
  if((d.rules||[]).length){box.append(el("p","k","规则 "+d.rules.length+" 条"));}
 }
+async function sysAction(path,body,okText){
+ try{const d=await post(path,body);setMsg("sys_msg","ok",okText);tickSys();return d;}
+ catch(e){setMsg("sys_msg","bad","操作失败："+e.message);throw e;}
+}
+function svcBtn(name,action,label,danger){
+ const b=el("button",danger?"danger":null,label);b.type="button";
+ b.style.padding="4px 10px";b.style.margin="2px 4px 2px 0";b.style.fontSize="13px";
+ b.onclick=async()=>{
+  if((action==="stop"||action==="disable")&&
+     !confirm("确认对服务 "+name+" 执行 "+action+"？误停可能断网，且没有自动恢复。"))return;
+  await sysAction("/api/service","service="+encodeURIComponent(name)+
+   "&action="+action,name+" "+action+" 已执行").catch(()=>{});
+ };
+ return b;
+}
+async function tickSys(){
+ try{
+  const r=await fetch("/api/services",{headers:writeHeaders()});
+  const d=await r.json().catch(()=>({}));
+  const box=$("sys_services");box.replaceChildren();
+  if(!r.ok){box.append(el("span","bad","服务读取失败 HTTP "+r.status));}
+  else{
+   const t=el("table");const hr=el("tr");
+   for(const h of ["服务","运行","开机","操作"])hr.append(el("th",null,h));
+   t.append(hr);
+   for(const sv of (d.services||[])){
+    const tr=el("tr");
+    tr.append(el("td",null,sv.name),
+     el("td",sv.running?"ok":"bad",sv.running?"运行中":"未运行"),
+     el("td",null,sv.enabled?"启用":"禁用"));
+    const ops=el("td");
+    ops.append(svcBtn(sv.name,"start","启动"),svcBtn(sv.name,"restart","重启"),
+     svcBtn(sv.name,"stop","停止",true),svcBtn(sv.name,"enable","开机启用"),
+     svcBtn(sv.name,"disable","开机禁用",true));
+    tr.append(ops);t.append(tr);
+   }
+   box.append(t);
+  }
+ }catch(e){$("sys_services").replaceChildren(el("span","bad","服务读取失败："+e));}
+ try{
+  const r=await fetch("/api/backup/list",{headers:writeHeaders()});
+  const d=await r.json().catch(()=>({}));
+  const box=$("sys_backups");box.replaceChildren();
+  if(!r.ok){box.append(el("span","bad","备份列表读取失败 HTTP "+r.status));}
+  else if(!(d.backups||[]).length){box.append(el("p","empty","暂无备份"));}
+  else{
+   const t=el("table");const hr=el("tr");
+   for(const h of ["备份","大小","时间","操作"])hr.append(el("th",null,h));
+   t.append(hr);
+   for(const b of d.backups){
+    const tr=el("tr");
+    tr.append(el("td",null,b.name),el("td",null,fmtB(b.size)),
+     el("td",null,b.mtime?new Date(b.mtime*1000).toLocaleString():"—"));
+    const ops=el("td");
+    const dl=el("button",null,"下载");dl.type="button";
+    dl.style.padding="4px 10px";dl.style.margin="2px 4px 2px 0";dl.style.fontSize="13px";
+    dl.onclick=async()=>{
+     try{
+      const rr=await fetch("/api/backup/download?name="+encodeURIComponent(b.name),
+       {headers:writeHeaders()});
+      if(!rr.ok)throw new Error("HTTP "+rr.status);
+      const blob=await rr.blob();
+      const a=document.createElement("a");
+      a.href=URL.createObjectURL(blob);a.download=b.name;a.click();
+      setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+     }catch(e){setMsg("sys_msg","bad","下载失败："+e.message);}
+    };
+    const rs=el("button","danger","恢复");rs.type="button";
+    rs.style.padding="4px 10px";rs.style.margin="2px 4px 2px 0";rs.style.fontSize="13px";
+    rs.onclick=async()=>{
+     if(!confirm("恢复备份 "+b.name+"？将全量替换当前配置。"))return;
+     if(!confirm("再次确认：恢复前会自动快照当前配置，可手动回滚。继续？"))return;
+     await sysAction("/api/restore","name="+encodeURIComponent(b.name)+
+      "&confirm=yes","已恢复 "+b.name).catch(()=>{});
+    };
+    ops.append(dl,rs);tr.append(ops);t.append(tr);
+   }
+   box.append(t);
+  }
+ }catch(e){$("sys_backups").replaceChildren(el("span","bad","备份列表读取失败："+e));}
+ try{
+  const r=await fetch("/api/cron",{headers:writeHeaders()});
+  const d=await r.json().catch(()=>({}));
+  if(r.ok&&d.daily_reboot)$("f_cron_reboot").value=d.daily_reboot;
+ }catch(e){}
+}
+$("btn_backup").onclick=async()=>{
+ if(!confirm("创建配置备份？备份含 WiFi/PPPoE 密码。"))return;
+ await sysAction("/api/backup","","备份已创建").catch(()=>{});
+};
+$("btn_reboot").onclick=async()=>{
+ if(!confirm("确认重启路由器？"))return;
+ if(!confirm("再次确认重启？重启期间网络会中断。"))return;
+ await sysAction("/api/reboot","confirm=yes","重启已启动").catch(()=>{});
+};
+$("btn_cron_set").onclick=async()=>{
+ const v=$("f_cron_reboot").value.trim();
+ if(!v){setMsg("sys_msg","warn","先填 HH:MM");return;}
+ await sysAction("/api/cron","cron_reboot_daily="+encodeURIComponent(v),
+  "每日重启已设置 "+v).catch(()=>{});
+};
+$("btn_cron_off").onclick=async()=>{
+ await sysAction("/api/cron","cron_reboot_daily=off","每日重启已关闭").catch(()=>{});
+};
+$("f_token").addEventListener("change",tickSys);
+tickSys();setInterval(tickSys,15000);
 const RENDER={net:renderNet,wifi:renderWifi,dhcp:renderDhcp,firewall:renderFirewall};
 async function tickRo(){
  for(const name of ["net","wifi","dhcp","firewall","logs"]){
   const elx=$("ro_"+name);
+  if(name==="logs"&&$("log_auto").value!=="1"&&!window.__logsForce)continue;
   try{
-   const r=await fetch("/api/"+name,{headers:writeHeaders()});
+   const qs=name==="logs"&&$("log_filter").value
+    ?"?limit=100&filter="+encodeURIComponent($("log_filter").value):"";
+   const r=await fetch("/api/"+name+qs,{headers:writeHeaders()});
    const d=await r.json().catch(()=>({}));
    if(!r.ok){elx.replaceChildren(el("span","bad","读取失败 HTTP "+r.status+" "+(d.error||"")));continue;}
    if(name==="logs"){elx.textContent=d.available?(d.lines||[]).join("\n"):"日志不可读";}
@@ -2622,6 +3368,8 @@ async function tickRo(){
  }
 }
 $("f_token").addEventListener("change",tickRo);
+$("log_filter").addEventListener("change",()=>{window.__logsForce=1;tickRo().then(()=>window.__logsForce=0);});
+$("btn_logs_refresh").onclick=()=>{window.__logsForce=1;tickRo().then(()=>window.__logsForce=0);};
 tickRo();setInterval(tickRo,15000);
 </script></body></html>
 "#;
@@ -2634,6 +3382,16 @@ fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &str) {
         "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len());
     let _ = stream.write_all(resp.as_bytes());
+}
+fn respond_bytes(stream: &mut TcpStream, code: u16, ctype: &str,
+                 filename: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\n\
+         Content-Length: {}\r\n\
+         Content-Disposition: attachment; filename=\"{filename}\"\r\n\
+         Connection: close\r\n\r\n", body.len());
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
 }
 fn json_err(code: u16, msg: &str) -> (u16, &'static str, String) {
     (code, "application/json", format!("{{\"error\":\"{}\"}}", esc(msg)))
@@ -2731,6 +3489,25 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
             Err(e) => Some(json_err(500, &e)),
         }
     };
+    if method == "GET" && path == "/api/backup/download" {
+        if let Some((code, ctype, resp_body)) = write_gate(s) {
+            respond(&mut stream, code, ctype, &resp_body);
+            return;
+        }
+        let name = query.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            if k == "name" { url_decode(v).ok() } else { None }
+        }).unwrap_or_default();
+        match backup_download(s, &name) {
+            Ok((name, bytes)) => respond_bytes(
+                &mut stream, 200, "application/gzip", &name, &bytes),
+            Err(e) => {
+                let (code, ctype, resp_body) = json_err(400, &e);
+                respond(&mut stream, code, ctype, &resp_body);
+            }
+        }
+        return;
+    }
     let (code, ctype, resp_body) = match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") =>
             (200, "text/html; charset=utf-8", PANEL_HTML.to_string()),
@@ -2762,12 +3539,24 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
             Some(err) => err,
             None => (200, "application/json", logs_json_query(&query)),
         },
+        ("GET", "/api/services") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", services_json(s)),
+        },
+        ("GET", "/api/cron") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", cron_json()),
+        },
+        ("GET", "/api/backup/list") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", backup_list_json(s)),
+        },
         ("GET", "/healthz") => (200, "text/plain", "ok\n".into()),
         ("POST", "/api/apply") => {
             if let Some(err) = write_gate(s) {
                 err
             } else {
-                match parse_apply_body(&body) {
+                match parse_apply_body_settings(s, &body) {
                     // Validation failed: no snapshot, no pending.
                     Err(e) => json_err(400, &e),
                     Ok(changes) => match apply(s, &changes) {
@@ -2822,6 +3611,41 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
                     Err(e) => json_err(409, &e),
                 }
             }
+        }
+        ("POST", "/api/service") => {
+            if let Some(err) = write_gate(s) { err }
+            else { match service_action(s, &body) {
+                Ok(j) => (200, "application/json", j),
+                Err(e) => json_err(400, &e),
+            } }
+        }
+        ("POST", "/api/reboot") => {
+            if let Some(err) = write_gate(s) { err }
+            else { match reboot_action(s, &body) {
+                Ok(j) => (200, "application/json", j),
+                Err(e) => json_err(409, &e),
+            } }
+        }
+        ("POST", "/api/backup") => {
+            if let Some(err) = write_gate(s) { err }
+            else { match backup_create(s) {
+                Ok(j) => (200, "application/json", j),
+                Err(e) => json_err(409, &e),
+            } }
+        }
+        ("POST", "/api/restore") => {
+            if let Some(err) = write_gate(s) { err }
+            else { match restore_backup(s, &body) {
+                Ok(j) => (200, "application/json", j),
+                Err(e) => json_err(409, &e),
+            } }
+        }
+        ("POST", "/api/cron") => {
+            if let Some(err) = write_gate(s) { err }
+            else { match cron_set(s, &body) {
+                Ok(j) => (200, "application/json", j),
+                Err(e) => json_err(400, &e),
+            } }
         }
         ("POST", "/api/rollback") => {
             if let Some(err) = write_gate(s) {
@@ -2906,6 +3730,34 @@ fn main() {
         "dhcp" => Ok(dhcp_json(&s)),
         "firewall" => Ok(firewall_json(&s)),
         "logs" => Ok(logs_json()),
+        "services" => Ok(services_json(&s)),
+        "cron" => Ok(cron_json()),
+        "backup-list" => Ok(backup_list_json(&s)),
+        "service" => {
+            let name = args.get(1).map(|x| x.as_str()).unwrap_or("");
+            let action = args.get(2).map(|x| x.as_str()).unwrap_or("");
+            service_action(&s, &format!("service={name}&action={action}"))
+        }
+        "reboot" => {
+            if args[1..].iter().any(|a| a == "--yes") {
+                reboot_action(&s, "confirm=yes")
+            } else {
+                Err("reboot needs --yes".into())
+            }
+        }
+        "backup" => backup_create(&s),
+        "restore" => {
+            let name = args.get(1).map(|x| x.as_str()).unwrap_or("");
+            if args[1..].iter().any(|a| a == "--yes") {
+                restore_backup(&s, &format!("name={name}&confirm=yes"))
+            } else {
+                Err("restore needs <backup-name> --yes".into())
+            }
+        }
+        "cron-reboot" => {
+            let v = args.get(1).map(|x| x.as_str()).unwrap_or("");
+            cron_set(&s, &format!("cron_reboot_daily={v}"))
+        }
         "serve" => serve(&s).map(|()| String::new()),
         "boot-recover" => boot_recover(&s).map(|pending| match pending {
             Some(token) => {
@@ -2937,7 +3789,7 @@ fn main() {
             watchdog(&s, &token, |secs| thread::sleep(Duration::from_secs(secs.max(1))))
         }
         other => Err(format!(
-            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|rollback-latest|status|system|net|wifi|dhcp|firewall|logs|serve|boot-recover|upgrade-check [sha256]|upgrade --yes [sha256]]")),
+            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|rollback-latest|status|system|net|wifi|dhcp|firewall|logs|services|cron|backup-list|service <name> <action>|reboot --yes|backup|restore <name> --yes|cron-reboot <HH:MM|off>|serve|boot-recover|upgrade-check [sha256]|upgrade --yes [sha256]]")),
     };
     match result {
         Ok(msg) => { if !msg.is_empty() { println!("{msg}"); } }
@@ -3314,7 +4166,7 @@ mod tests {
         let (s, _root) = temp_settings("sysjson");
         let j = system_json(&s);
         // Unreadable /proc + failing df => nulls, still valid shape.
-        assert!(j.contains("\"stage\":7"), "{j}");
+        assert!(j.contains("\"stage\":8"), "{j}");
         assert!(j.contains("\"uptime_seconds\":null"), "{j}");
         assert!(j.contains("\"loadavg\":null"), "{j}");
         assert!(j.contains("\"total_kb\":null"), "{j}");
@@ -3602,7 +4454,7 @@ mod tests {
         env::set_var("OWRT_CTRL_IW_CMD", "");
         let j = wifi_json(&s);
         env::remove_var("OWRT_CTRL_IW_CMD");
-        assert!(j.contains("\"stage\":7"), "{j}");
+        assert!(j.contains("\"stage\":8"), "{j}");
         assert!(j.contains("\"key_present\":true"), "{j}");
         assert!(!j.contains("s3cret"), "key leaked: {j}");
         let _ = fs::remove_dir_all(&root);
@@ -3640,7 +4492,7 @@ mod tests {
         env::set_var("OWRT_CTRL_LOG_CMD", "");
         env::set_var("OWRT_CTRL_LEASES_FILE", root.join("no-leases").to_str().unwrap());
         for j in [net_json(&s), wifi_json(&s), dhcp_json(&s), firewall_json(&s), logs_json()] {
-            assert!(j.contains("\"stage\":7"), "{j}");
+            assert!(j.contains("\"stage\":8"), "{j}");
             assert!(j.contains("\"available\":false"), "{j}");
         }
         env::remove_var("OWRT_CTRL_IW_CMD");
@@ -3768,8 +4620,9 @@ mod tests {
     // ---- stage 7 network writes + UI + fixes ----
     #[test]
     fn stage7_whitelist_accepts_and_rejects() {
-        assert_eq!(whitelist_change("wan_proto", "dhcp").unwrap(),
-            "network.wan.proto=dhcp");
+        let c = whitelist_changes("wan_proto", "dhcp").unwrap();
+        assert_eq!(c[0], "network.wan.proto=dhcp");
+        assert!(c.contains(&"!del network.wan.password".to_string()));
         assert_eq!(whitelist_change("lan_netmask", "255.255.255.0").unwrap(),
             "network.lan.netmask=255.255.255.0");
         assert_eq!(whitelist_change("dhcp_start", "100").unwrap(),
@@ -3805,7 +4658,8 @@ mod tests {
         // PPPoE group; password never in error text.
         let c = parse_apply_body("wan_username=user@isp&wan_password=s3cret!").unwrap();
         assert_eq!(c[0], "network.wan.proto=pppoe");
-        let e = parse_apply_body("wan_username=user&wan_password=has space").unwrap_err();
+        assert!(parse_apply_body("wan_username=user&wan_password=a+b").is_ok());
+        let e = parse_apply_body("wan_username=user&wan_password=+abc").unwrap_err();
         assert!(!e.contains("has space"));
         assert!(parse_apply_body("wan_username=only").is_err());
         // WAN modes are exclusive.
@@ -3834,7 +4688,7 @@ mod tests {
         assert!(PANEL_HTML.contains("prefers-color-scheme"));
         assert!(PANEL_HTML.contains("createElement"));
         assert!(!PANEL_HTML.contains("innerHTML"));
-        assert!(PANEL_HTML.contains("阶段7"));
+        assert!(PANEL_HTML.contains("阶段8"));
     }
     #[test]
     fn stage7_logs_query_and_lease_filter() {
@@ -3880,6 +4734,236 @@ mod tests {
         assert_eq!(reload_cmds("network").unwrap(),
             vec!["/etc/init.d/network reload".to_string()]);
         assert!(reload_cmds("bogus").is_none());
+    }
+
+    // ---- stage 8: six fixes + system surface ----
+    #[test]
+    fn stage8_wan_switch_clears_stale_fields() {
+        let dhcp = whitelist_changes("wan_proto", "dhcp").unwrap();
+        for f in ["ipaddr", "netmask", "gateway", "dns", "username", "password"] {
+            assert!(dhcp.contains(&format!("!del network.wan.{f}")), "{f}");
+        }
+        let st = wan_static_changes("1.2.3.4", "255.255.255.0", "1.2.3.1",
+                                    Some("8.8.8.8")).unwrap();
+        assert!(st.contains(&"!del network.wan.username".to_string()));
+        assert!(st.contains(&"!del network.wan.password".to_string()));
+        let del = st.iter().position(|c| c == "!del network.wan.dns").unwrap();
+        assert_eq!(st[del + 1], "!addlist network.wan.dns=8.8.8.8");
+        let pp = wan_pppoe_changes("user@isp", "a b c").unwrap();
+        for f in ["ipaddr", "netmask", "gateway", "dns"] {
+            assert!(pp.contains(&format!("!del network.wan.{f}")), "{f}");
+        }
+        assert!(wan_pppoe_changes("user", " lead").is_err());
+        assert!(wan_pppoe_changes("user", "trail ").is_err());
+        assert!(validate_wifi_key(" correcthorse").is_err());
+        assert!(validate_wifi_key("correcthorse ").is_err());
+        assert!(validate_wifi_key("correct horse").is_ok());
+    }
+    fn stage8_settings(tag: &str) -> (Settings, PathBuf) {
+        let (s, root) = temp_settings(tag);
+        fs::write(s.config_dir.join("network"),
+            "config interface 'lan'\n option ipaddr '192.168.1.1'\n \
+             option netmask '255.255.255.0'\n").unwrap();
+        fs::write(s.config_dir.join("dhcp"),
+            "config dhcp 'lan'\n option start '100'\n option limit '150'\n")
+            .unwrap();
+        (s, root)
+    }
+    #[test]
+    fn stage8_dhcp_pool_joint_validation() {
+        let (s, _root) = stage8_settings("dhcp-pool");
+        assert!(parse_apply_body_settings(&s,
+            "dhcp_start=200&dhcp_limit=55").is_err());
+        assert!(parse_apply_body_settings(&s,
+            "dhcp_start=200&dhcp_limit=54").is_ok());
+        // Merged with current limit=150: start alone can overflow.
+        assert!(parse_apply_body_settings(&s, "dhcp_start=200").is_err());
+        assert!(parse_apply_body_settings(&s, "dhcp_limit=54").is_ok());
+    }
+    #[test]
+    fn stage8_fwd_duplicate_subnet_and_delete() {
+        let (s, _root) = stage8_settings("fwd8");
+        fs::write(s.config_dir.join("firewall"),
+            "config redirect 'fwd_old'\n option name 'old'\n \
+             option proto 'tcp'\n option src_dport '8080'\n").unwrap();
+        let grp = |name: &str, proto: &str, dip: &str| format!(
+            "fwd_name={name}&fwd_src_dport=8080&fwd_dest_ip={dip}\
+             &fwd_dest_port=80&fwd_proto={proto}");
+        assert!(parse_apply_body_settings(&s,
+            &grp("other", "tcp", "192.168.1.50")).is_err());
+        assert!(parse_apply_body_settings(&s,
+            &grp("other", "tcpudp", "192.168.1.50")).is_err());
+        assert!(parse_apply_body_settings(&s,
+            &grp("other", "udp", "192.168.1.50")).is_ok());
+        assert!(parse_apply_body_settings(&s,
+            &grp("other", "udp", "192.168.2.50")).is_err());
+        // Same name update is idempotent, not a duplicate.
+        assert!(parse_apply_body_settings(&s,
+            &grp("old", "tcp", "192.168.1.50")).is_ok());
+        let c = parse_apply_body_settings(&s, "fwd_delete=old").unwrap();
+        assert_eq!(c, vec!["!delsec firewall.fwd_old".to_string()]);
+        assert!(parse_apply_body_settings(&s, "fwd_delete=missing").is_err());
+    }
+    #[test]
+    fn stage8_encryption_needs_key() {
+        let (s, _root) = stage8_settings("enc8");
+        fs::write(s.config_dir.join("wireless"),
+            "config wifi-iface\n option ssid 'x'\n option encryption 'none'\n")
+            .unwrap();
+        assert!(parse_apply_body_settings(&s, "wifi_encryption=sae").is_err());
+        assert!(parse_apply_body_settings(&s,
+            "wifi_encryption=sae&wifi_key=correcthorse").is_ok());
+        fs::write(s.config_dir.join("wireless"),
+            "config wifi-iface\n option ssid 'x'\n option key 'secret123'\n")
+            .unwrap();
+        assert!(parse_apply_body_settings(&s, "wifi_encryption=sae").is_ok());
+    }
+    #[test]
+    fn stage8_wan_health_necessary_condition() {
+        let _g = ENV_LOCK.lock().unwrap();
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
+        env::set_var("OWRT_CTRL_WAN_WAIT_S", "0");
+        let (s, root) = stage8_settings("wan-health");
+        let noaddr = root.join("ip-noaddr");
+        fs::write(&noaddr, "#!/bin/sh\necho '2: eth1: <UP>'\n").unwrap();
+        fs::set_permissions(&noaddr, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_WAN_ADDR_CMD", noaddr.display().to_string());
+        let (ok, why) = wan_address_check(&s);
+        assert!(!ok && why.contains("no IPv4"), "{why}");
+        // WAN change + no address => immediate rollback, no pending.
+        let changes = whitelist_changes("wan_proto", "dhcp").unwrap();
+        let err = apply(&s, &changes).unwrap_err();
+        assert!(err.contains("rolled back"), "{err}");
+        assert!(read_pending(&s).is_none());
+        let addr = root.join("ip-addr");
+        fs::write(&addr,
+            "#!/bin/sh\necho '    inet 203.0.113.5/24 scope global eth1'\n")
+            .unwrap();
+        fs::set_permissions(&addr, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_WAN_ADDR_CMD", addr.display().to_string());
+        assert!(wan_address_check(&s).0);
+        apply(&s, &changes).unwrap();
+        confirm(&s).unwrap();
+        env::remove_var("OWRT_CTRL_WAN_ADDR_CMD");
+        env::remove_var("OWRT_CTRL_WAN_WAIT_S");
+        env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
+    }
+    #[test]
+    fn stage8_service_and_reboot_guards() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = stage8_settings("svc8");
+        assert!(service_action(&s, "service=bogus&action=start").is_err());
+        assert!(service_action(&s, "service=owrt-ctrl&action=stop").is_err());
+        assert!(service_action(&s, "service=owrt-ctrl&action=disable").is_err());
+        assert!(service_action(&s, "service=network&action=stop").is_err());
+        let init = root.join("init.d");
+        fs::create_dir_all(&init).unwrap();
+        fs::write(init.join("network"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(init.join("network"),
+                            fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_INIT_DIR", init.display().to_string());
+        assert!(service_action(&s, "service=network&action=restart").is_ok());
+        assert!(reboot_action(&s, "").is_err());
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
+        apply(&s, &["network.lan.ipaddr=192.168.1.2".into()]).unwrap();
+        assert!(reboot_action(&s, "confirm=yes").is_err());
+        rollback(&s).unwrap();
+        env::set_var("OWRT_CTRL_REBOOT_CMD", "/bin/true");
+        env::set_var("OWRT_CTRL_REBOOT_DELAY_S", "0");
+        assert!(reboot_action(&s, "confirm=yes").is_ok());
+        env::remove_var("OWRT_CTRL_INIT_DIR");
+        env::remove_var("OWRT_CTRL_REBOOT_CMD");
+        env::remove_var("OWRT_CTRL_REBOOT_DELAY_S");
+        env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
+    }
+    #[test]
+    fn stage8_backup_restore_and_tar_validation() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = stage8_settings("backup8");
+        let fake = root.join("fake-sysupgrade");
+        fs::write(&fake, "#!/bin/sh\nif [ \"$1\" = -b ]; then \
+            echo backupdata > \"$2\"; fi\nexit 0\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_SYSUPGRADE", fake.display().to_string());
+        let j = backup_create(&s).unwrap();
+        assert!(j.contains("backup-"), "{j}");
+        let list = list_backups(&s);
+        assert_eq!(list.len(), 1);
+        let (name, bytes) = backup_download(&s, &list[0].0).unwrap();
+        assert_eq!(name, list[0].0);
+        assert!(!bytes.is_empty());
+        assert!(backup_download(&s, "../etc/passwd").is_err());
+        assert!(backup_download(&s, "backup-1.tar.gz/evil").is_err());
+        // Prune keeps newest 5.
+        for i in 1..=6 {
+            fs::write(backups_dir(&s).join(format!("backup-{i}.tar.gz")),
+                      "x").unwrap();
+        }
+        prune_backup_dir(&s, 5, None);
+        assert_eq!(list_backups(&s).len(), 5);
+        // Tar entry validation.
+        assert!(validate_tar_entries("etc/config/network\n").is_ok());
+        assert!(validate_tar_entries("./etc/config/network\n").is_ok());
+        assert!(validate_tar_entries("../etc/config/network\n").is_err());
+        assert!(validate_tar_entries("/etc/config/network\n").is_err());
+        assert!(validate_tar_entries("etc/passwd\n").is_err());
+        // Restore a real tar.gz with etc/config payload.
+        let staging = root.join("staging/etc/config");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("network"), "config interface 'lan'\n").unwrap();
+        let archive = backups_dir(&s).join("backup-424242.tar.gz");
+        let st = Command::new("tar")
+            .args(["-czf", &archive.display().to_string(),
+                   "-C", &root.join("staging").display().to_string(),
+                   "etc/config/network"])
+            .status().unwrap();
+        assert!(st.success());
+        assert!(restore_backup(&s, "name=backup-424242.tar.gz").is_err());
+        let j = restore_backup(&s,
+            "name=backup-424242.tar.gz&confirm=yes").unwrap();
+        assert!(j.contains("pre-restore") || j.contains("snapshot"), "{j}");
+        assert!(latest_snapshot(&s).is_some());
+        env::remove_var("OWRT_CTRL_SYSUPGRADE");
+    }
+    #[test]
+    fn stage8_cron_preset_toggle() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = stage8_settings("cron8");
+        let crontab = root.join("crontabs/root");
+        fs::create_dir_all(crontab.parent().unwrap()).unwrap();
+        fs::write(&crontab, "0 3 * * * /usr/bin/other-job\n").unwrap();
+        env::set_var("OWRT_CTRL_CRONTAB", crontab.display().to_string());
+        env::set_var("OWRT_CTRL_INIT_DIR", root.join("no-init").display().to_string());
+        assert!(cron_set(&s, "cron_reboot_daily=25:00").is_err());
+        cron_set(&s, "cron_reboot_daily=04:30").unwrap();
+        let text = fs::read_to_string(&crontab).unwrap();
+        assert!(text.contains("30 4 * * * /sbin/reboot # owrt-ctrl:daily-reboot"),
+                "{text}");
+        assert!(text.contains("other-job"), "{text}");
+        assert!(PathBuf::from(format!("{}.bak", crontab.display())).exists());
+        assert!(cron_json().contains("\"daily_reboot\":\"04:30\""));
+        cron_set(&s, "cron_reboot_daily=off").unwrap();
+        let text = fs::read_to_string(&crontab).unwrap();
+        assert!(!text.contains("daily-reboot") && text.contains("other-job"),
+                "{text}");
+        let rows = parse_cron("0 3 * * * run password=hunter2 now\n# comment\n");
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].1.contains("hunter2"), "{:?}", rows);
+        env::remove_var("OWRT_CTRL_CRONTAB");
+        env::remove_var("OWRT_CTRL_INIT_DIR");
+    }
+    #[test]
+    fn stage8_panel_system_card() {
+        assert!(PANEL_HTML.contains("阶段8"));
+        assert!(PANEL_HTML.contains("sys_services"));
+        assert!(PANEL_HTML.contains("btn_backup"));
+        assert!(PANEL_HTML.contains("btn_reboot"));
+        assert!(PANEL_HTML.contains("f_fwd_delete"));
+        assert!(PANEL_HTML.contains("log_filter"));
+        assert!(!PANEL_HTML.contains("innerHTML"));
+        let (s, _root) = stage8_settings("panel8");
+        assert!(services_json(&s).contains("\"stage\":8"));
+        assert!(backup_list_json(&s).contains("\"stage\":8"));
     }
 
 }

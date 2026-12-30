@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# owrt-ctrl stage 7 (0.7.0) procd service. Install as /etc/init.d/owrt-ctrl,
+# owrt-ctrl stage 8 (0.8.0) procd service. Install as /etc/init.d/owrt-ctrl,
 # binary at /usr/sbin/owrt-ctrl. Serves panel + HTTP API on :8081 and, on boot,
 # rolls back any transaction that was pending across a reboot/power loss.
 # Write auth always on: owrt-ctrl.main.token in /etc/config/owrt-ctrl
