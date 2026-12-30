@@ -1,5 +1,5 @@
 name: CI RustRouter TR3000 Stage6
-# RustRouter stage 6 fix 0.6.1 (stages 1-5 kept + low-risk writes;
+# RustRouter stage 7 0.7.0 (stages 1-5 kept + low-risk writes;
 # packaging hardening; expanded in-repo source only, no tarball
 # bootstrap) pipeline:
 # rust-check -> rust-cross -> openwrt-build -> image-verify -> release(tag)
@@ -26,7 +26,7 @@ jobs:
         run: |
           set -eu
           if ls rustrouter-*.tar.gz >/dev/null 2>&1; then
-            echo "FAIL: rustrouter tarball in repo root; rustrouter-stage6fix builds from expanded source only, delete it"
+            echo "FAIL: rustrouter tarball in repo root; rustrouter-stage7 builds from expanded source only, delete it"
             ls -l rustrouter-*.tar.gz
             exit 1
           fi
@@ -38,7 +38,7 @@ jobs:
           test -f scripts/verify-image.sh
           test -f configs/tr3000-256mb.config
           test -f feeds.conf
-          grep -q "^PKG_VERSION:=0.6.1" package/owrt-ctrl/Makefile
+          grep -q "^PKG_VERSION:=0.7.0" package/owrt-ctrl/Makefile
           diff -r rust package/owrt-ctrl/src
       - name: cargo test
         run: cd rust && cargo test --locked
@@ -54,7 +54,7 @@ jobs:
         run: |
           set -eu
           if ls rustrouter-*.tar.gz >/dev/null 2>&1; then
-            echo "FAIL: rustrouter tarball in repo root; rustrouter-stage6fix builds from expanded source only, delete it"
+            echo "FAIL: rustrouter tarball in repo root; rustrouter-stage7 builds from expanded source only, delete it"
             ls -l rustrouter-*.tar.gz
             exit 1
           fi
@@ -66,7 +66,7 @@ jobs:
           test -f scripts/verify-image.sh
           test -f configs/tr3000-256mb.config
           test -f feeds.conf
-          grep -q "^PKG_VERSION:=0.6.1" package/owrt-ctrl/Makefile
+          grep -q "^PKG_VERSION:=0.7.0" package/owrt-ctrl/Makefile
           diff -r rust package/owrt-ctrl/src
       - name: Cross build aarch64 musl (MT7981)
         run: |
@@ -94,7 +94,7 @@ jobs:
         run: |
           set -eu
           if ls rustrouter-*.tar.gz >/dev/null 2>&1; then
-            echo "FAIL: rustrouter tarball in repo root; rustrouter-stage6fix builds from expanded source only, delete it"
+            echo "FAIL: rustrouter tarball in repo root; rustrouter-stage7 builds from expanded source only, delete it"
             ls -l rustrouter-*.tar.gz
             exit 1
           fi
@@ -106,7 +106,7 @@ jobs:
           test -f scripts/verify-image.sh
           test -f configs/tr3000-256mb.config
           test -f feeds.conf
-          grep -q "^PKG_VERSION:=0.6.1" package/owrt-ctrl/Makefile
+          grep -q "^PKG_VERSION:=0.7.0" package/owrt-ctrl/Makefile
           diff -r rust package/owrt-ctrl/src
       - name: Free disk + build deps
         run: |
@@ -199,7 +199,7 @@ jobs:
         run: |
           set -eu
           if ls rustrouter-*.tar.gz >/dev/null 2>&1; then
-            echo "FAIL: rustrouter tarball in repo root; rustrouter-stage6fix builds from expanded source only, delete it"
+            echo "FAIL: rustrouter tarball in repo root; rustrouter-stage7 builds from expanded source only, delete it"
             ls -l rustrouter-*.tar.gz
             exit 1
           fi
@@ -211,7 +211,7 @@ jobs:
           test -f scripts/verify-image.sh
           test -f configs/tr3000-256mb.config
           test -f feeds.conf
-          grep -q "^PKG_VERSION:=0.6.1" package/owrt-ctrl/Makefile
+          grep -q "^PKG_VERSION:=0.7.0" package/owrt-ctrl/Makefile
           diff -r rust package/owrt-ctrl/src
       - name: Download firmware artifact + re-verify
         env:
@@ -256,4 +256,4 @@ jobs:
           (cd out && sha256sum $(for f in $files; do basename "$f"; done) > SHA256SUMS.release)
           cat out/SHA256SUMS.release
           # shellcheck disable=SC2086
-          gh release create "${{ github.ref_name }}" $files out/SHA256SUMS.release --title "RustRouter TR3000 rustrouter-stage6fix ${{ github.ref_name }}" --notes "Cudy TR3000 256MB v1 (cudy_tr3000-256mb-v1). Verify SHA256SUMS.release + backup Factory before any flash." || gh release upload "${{ github.ref_name }}" $files out/SHA256SUMS.release --clobber
+          gh release create "${{ github.ref_name }}" $files out/SHA256SUMS.release --title "RustRouter TR3000 rustrouter-stage7 ${{ github.ref_name }}" --notes "Cudy TR3000 256MB v1 (cudy_tr3000-256mb-v1). Verify SHA256SUMS.release + backup Factory before any flash." || gh release upload "${{ github.ref_name }}" $files out/SHA256SUMS.release --clobber
