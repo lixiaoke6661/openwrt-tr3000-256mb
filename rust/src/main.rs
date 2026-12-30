@@ -1,4 +1,4 @@
-//! owrt-ctrl stage 6 fix (0.6.1): transactional config engine (stage 1) + status
+//! owrt-ctrl stage 7: transactional config engine (stage 1) + status
 //! panel (stage 2) + controlled writes, beside the official OpenWrt
 //! base (kernel/drivers/procd/netifd/hostapd/fw4/dnsmasq/ubus/
 //! sysupgrade stay untouched). Rust only orchestrates via uci + init.d.
@@ -48,17 +48,24 @@
 //! every source degrades to available:false / empty lists instead
 //! of failing. Secrets are never emitted: wifi key/psk/password
 //! options only surface as key_present:true. Stage 6 (0.6.0) adds low-risk
-//! writes to the same whitelist/transaction: timezone (zonename),
+//! writes to the same whitelist/transaction: timezone (zonename +
+//! POSIX timezone pair from a built-in table; unknown zones are
+//! rejected before the transaction, never half-written),
 //! NTP server (list replaced via delete+add_list), wifi channel /
 //! txpower / encryption / key (key is write-only, never echoed),
 //! and a static DHCP lease (lease_name+lease_mac+lease_ip as a
-//! group, named section dhcp.host_<name>). No WAN/firewall writes
-//! yet (stage 7); LuCI still retained. Stage 6 fix (0.6.1):
-//! command errors redact secret option values (wifi key no longer
-//! echoes in HTTP errors); reload map fixed (dhcp->dnsmasq restart,
-//! firewall->firewall reload, system->system reload + sysntpd
-//! restart; previously dhcp/firewall reloaded network and NTP/
-//! timezone changes could stay inert).
+//! group, named section dhcp.host_<name>). Stage 7 (0.7.0) adds
+//! network writes (highest risk, same transaction): WAN proto
+//! dhcp, static-IP group, PPPoE group (password write-only), LAN
+//! netmask, DHCP pool start/limit/leasetime, port-forward group
+//! (firewall redirect named section) and lan/wan zone policies
+//! (zone resolved by name at apply time, never by index guess).
+//! Panel UI rebuilt: structured cards/tables rendered with
+//! textContent only, light/dark, responsive. Read-only fixes:
+//! /api/logs?limit=&filter=, expired leases filtered, firewall
+//! zones emit their network list, wifi stations scan every wlan*
+//! interface instead of hard-coded wlan0. LuCI still retained
+//! (stage 9 removes it).
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -89,9 +96,9 @@
 //!   OWRT_CTRL_BOARD        default cudy,tr3000-256mb-v1
 //!   OWRT_CTRL_UPGRADE_SHA256 optional expected image sha256 (hex)
 //!   OWRT_CTRL_LEASES_FILE  default /tmp/dhcp.leases (stage 5)
-//!   OWRT_CTRL_IW_CMD       default "iw dev wlan0 station dump";
+//!   OWRT_CTRL_IW_CMD       default: iw per wlan* iface in /proc/net/dev;
 //!                          empty = skip station list (stage 5)
-//!   OWRT_CTRL_LOG_CMD      default "logread -l 100"; empty = skip
+//!   OWRT_CTRL_LOG_CMD      default "logread -l <limit>"; empty = skip
 
 use std::env;
 use std::fs;
@@ -740,16 +747,36 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
                 if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
                 continue;
             }
+            if let Some(rest) = ch.strip_prefix("!zone ") {
+                // "!zone <zonename> <option>=<value>" (stage 7,
+                // whitelist-generated only): resolve the zone
+                // section index by its name option in the firewall
+                // UCI file; never guess @zone[0]/[1].
+                let (zone, kv) = rest.split_once(' ')
+                    .ok_or_else(|| "bad change".to_string())?;
+                let (opt, val) = kv.split_once('=')
+                    .ok_or_else(|| "bad change".to_string())?;
+                let secs = uci_file(s, "firewall")
+                    .ok_or("firewall config unreadable; refusing zone change")?;
+                let idx = secs.iter().filter(|x| x.typ == "zone")
+                    .position(|x| x.get("name") == Some(zone))
+                    .ok_or_else(|| format!("firewall zone {zone:?} not found"))?;
+                run_cmd(&s.uci, &["set", &format!("firewall.@zone[{idx}].{opt}={val}")])?;
+                if !touched.contains(&"firewall".to_string()) {
+                    touched.push("firewall".into());
+                }
+                continue;
+            }
             if let Some(rest) = ch.strip_prefix("!addlist ") {
                 let (key, _) = rest.split_once('=')
-                    .ok_or_else(|| format!("bad change {ch:?}, want key=value"))?;
+                    .ok_or_else(|| "bad change, want key=value".to_string())?;
                 run_cmd(&s.uci, &["add_list", rest])?;
                 let cfg = key.split('.').next().unwrap_or("").to_string();
                 if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
                 continue;
             }
             let (key, val) = ch.split_once('=')
-                .ok_or_else(|| format!("bad change {ch:?}, want key=value"))?;
+                .ok_or_else(|| "bad change, want key=value".to_string())?;
             if key == "network.lan.ipaddr" { expected_lan_ip = Some(val.to_string()); }
             run_cmd(&s.uci, &["set", ch])?;
             let cfg = key.split('.').next().unwrap_or("").to_string();
@@ -931,7 +958,7 @@ fn status_json(s: &Settings) -> String {
             uptime_now().map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(0)),
         None => "null".to_string(),
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
         ok, esc(&why), pending, upgrade_json(s))
 }
 
@@ -1032,7 +1059,7 @@ fn system_json(s: &Settings) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"service\":\"owrt-ctrl\",\"stage\":6,\"uptime_seconds\":{},\
+        "{{\"service\":\"owrt-ctrl\",\"stage\":7,\"uptime_seconds\":{},\
          \"loadavg\":{load_json},\
          \"memory\":{{\"total_kb\":{},\"free_kb\":{},\"available_kb\":{}}},\
          \"disk\":{disk_json},\"interfaces\":[{ifaces_json}],\
@@ -1260,7 +1287,7 @@ fn net_json(s: &Settings) -> String {
         .map(|(n, rx, tx)| format!(
             "{{\"name\":\"{}\",\"rx_bytes\":{rx},\"tx_bytes\":{tx}}}", esc(n)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
         secs.is_some(), jstr(gateway.as_deref()))
 }
 
@@ -1280,15 +1307,43 @@ fn wifi_json(s: &Settings) -> String {
             jstr(x.get("ssid")), jstr(x.get("encryption")), x.has_secret(),
             jbool_opt(x.get("disabled")), jbool_opt(x.get("hidden"))))
         .collect::<Vec<_>>().join(",")).unwrap_or_default();
-    let stations_text = run_env_cmd("OWRT_CTRL_IW_CMD", "iw dev wlan0 station dump");
-    let stations = stations_text.as_deref().map(parse_stations).unwrap_or_default();
-    let stations_json = stations.iter().map(|st| format!(
-        "{{\"mac\":\"{}\",\"signal_dbm\":{},\"rx_mbit\":{},\"tx_mbit\":{},\"connected_seconds\":{}}}",
-        esc(&st.mac), jnum(st.signal_dbm), jnum(st.rx_mbit),
+    // Stage 7 fix: scan every wlan* interface (TR3000 has two
+    // radios), not just wlan0. OWRT_CTRL_IW_CMD overrides with a
+    // single command (tests); empty value skips stations.
+    let mut stations: Vec<(String, Station)> = Vec::new();
+    let mut stations_available = false;
+    if let Ok(cmd) = env::var("OWRT_CTRL_IW_CMD") {
+        if let Some(text) = run_env_cmd("OWRT_CTRL_IW_CMD", "") {
+            stations_available = true;
+            stations = parse_stations(&text).into_iter()
+                .map(|st| ("wlan0".to_string(), st)).collect();
+        }
+        let _ = cmd;
+    } else {
+        let ifaces: Vec<String> = proc_text("net/dev")
+            .map(|t| parse_net_dev(&t)).unwrap_or_default()
+            .into_iter().map(|(n, _, _)| n)
+            .filter(|n| n.starts_with("wlan")).collect();
+        for iface in ifaces {
+            let cmd = format!("iw dev {iface} station dump");
+            let parts: Vec<&str> = cmd.split_whitespace().collect();
+            if let Ok(cap) = run_capture_timeout(parts[0], &parts[1..],
+                    Duration::from_secs(3)) {
+                if cap.success {
+                    stations_available = true;
+                    stations.extend(parse_stations(&cap.stdout)
+                        .into_iter().map(|st| (iface.clone(), st)));
+                }
+            }
+        }
+    }
+    let stations_json = stations.iter().map(|(iface, st)| format!(
+        "{{\"mac\":\"{}\",\"iface\":\"{}\",\"signal_dbm\":{},\"rx_mbit\":{},\"tx_mbit\":{},\"connected_seconds\":{}}}",
+        esc(&st.mac), esc(iface), jnum(st.signal_dbm), jnum(st.rx_mbit),
         jnum(st.tx_mbit), jnum(st.connected_seconds)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
-        secs.is_some(), stations_text.is_some())
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
+        secs.is_some(), stations_available)
 }
 
 fn dhcp_json(s: &Settings) -> String {
@@ -1308,12 +1363,16 @@ fn dhcp_json(s: &Settings) -> String {
     let leases_path = env::var("OWRT_CTRL_LEASES_FILE")
         .unwrap_or_else(|_| "/tmp/dhcp.leases".into());
     let leases_text = fs::read_to_string(&leases_path).ok();
-    let leases = leases_text.as_deref().map(parse_leases).unwrap_or_default();
+    // Stage 7 fix: drop expired leases (expiry 0 = infinite).
+    let now = now_epoch();
+    let leases: Vec<Lease> = leases_text.as_deref().map(parse_leases)
+        .unwrap_or_default().into_iter()
+        .filter(|l| l.expiry == 0 || l.expiry > now).collect();
     let leases_json = leases.iter().map(|l| format!(
         "{{\"expiry\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"hostname\":\"{}\"}}",
         l.expiry, esc(&l.mac), esc(&l.ip), esc(&l.hostname)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
         secs.is_some(), leases_text.is_some())
 }
 
@@ -1329,23 +1388,50 @@ fn firewall_json(s: &Settings) -> String {
                 })
             .collect::<Vec<_>>().join(",")).unwrap_or_default()
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
         secs.is_some(),
         pick("defaults", &["input", "output", "forward", "syn_flood"]),
-        pick("zone", &["name", "input", "output", "forward", "masq", "mtu_fix"]),
+        // Stage 7 fix: zones also emit their network list.
+        secs.as_ref().map(|all| all.iter().filter(|x| x.typ == "zone")
+            .map(|x| format!("{{{},\"network\":{}}}",
+                fields_json(x, &["name", "input", "output", "forward", "masq", "mtu_fix"]),
+                jlist(x.list("network"))))
+            .collect::<Vec<_>>().join(",")).unwrap_or_default(),
         pick("forwarding", &["src", "dest"]),
         pick("rule", &["name", "src", "dest", "proto", "dest_port", "target", "enabled"]),
         pick("redirect", &["name", "src", "src_dport", "dest", "dest_ip", "dest_port", "proto", "target", "enabled"]))
 }
 
-fn logs_json() -> String {
-    let text = run_env_cmd("OWRT_CTRL_LOG_CMD", "logread -l 100");
-    let lines = text.as_deref().map(|t| parse_logs(t, 100)).unwrap_or_default();
+/// Stage 7 fix: ?limit=1..500 (default 100) and ?filter=text
+/// (case-insensitive substring, max 64 chars) on /api/logs.
+fn logs_json_query(query: &str) -> String {
+    let mut limit = 100usize;
+    let mut filter = String::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "limit" => if let Ok(n) = url_decode(v).unwrap_or_default().parse::<usize>() {
+                    limit = n.clamp(1, 500);
+                },
+                "filter" => filter = url_decode(v).unwrap_or_default()
+                    .chars().take(64).collect(),
+                _ => {}
+            }
+        }
+    }
+    let default_cmd = format!("logread -l {limit}");
+    let text = run_env_cmd("OWRT_CTRL_LOG_CMD", &default_cmd);
+    let mut lines = text.as_deref().map(|t| parse_logs(t, limit)).unwrap_or_default();
+    if !filter.is_empty() {
+        let f = filter.to_ascii_lowercase();
+        lines.retain(|l| l.to_ascii_lowercase().contains(&f));
+    }
     let lines_json = lines.iter()
         .map(|l| format!("\"{}\"", esc(l))).collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"lines\":[{lines_json}]}}",
-        text.is_some())
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":7,\"available\":{},\"limit\":{},\"lines\":[{lines_json}]}}",
+        text.is_some(), limit)
 }
+fn logs_json() -> String { logs_json_query("") }
 
 // ---------- stage 3: controlled writes (whitelist + token) ----------
 // The only fields the HTTP API may change. Validation runs before any
@@ -1386,9 +1472,14 @@ fn validate_ssid(v: &str) -> Result<(), String> {
     }
     Ok(())
 }
-const APPLY_ALLOWED: &str = "hostname, lan_ip, ssid, timezone, ntp_server, \
-    wifi_channel, wifi_txpower, wifi_encryption, wifi_key, \
-    lease_name+lease_mac+lease_ip (group)";
+const APPLY_ALLOWED: &str = "hostname, lan_ip, lan_netmask, ssid, timezone, \
+    ntp_server, wifi_channel, wifi_txpower, wifi_encryption, wifi_key, \
+    dhcp_start, dhcp_limit, dhcp_leasetime, wan_proto=dhcp, \
+    zone_{lan,wan}_{input,output,forward}, \
+    lease_name+lease_mac+lease_ip (group), \
+    wan_ip+wan_netmask+wan_gateway[+wan_dns] (static group), \
+    wan_username+wan_password (pppoe group), \
+    fwd_name+fwd_src_dport+fwd_dest_ip+fwd_dest_port+fwd_proto (group)";
 
 fn validate_zonename(v: &str) -> Result<(), String> {
     if v.is_empty() || v.len() > 64 {
@@ -1401,6 +1492,83 @@ fn validate_zonename(v: &str) -> Result<(), String> {
         return Err(format!("timezone {v:?} is not a zonename like Asia/Shanghai"));
     }
     Ok(())
+}
+/// zonename -> POSIX TZ string (the value OpenWrt puts in
+/// system.@system[0].timezone and /etc/TZ; same values as the
+/// official zoneinfo mapping, DST rules included). Writing only
+/// zonename leaves the old POSIX value in place, so the pair must
+/// always be set together. Unknown zonenames are rejected before
+/// any transaction starts: a half-applied pair (new zonename, old
+/// POSIX) is exactly the bug this fixes, and guessing an offset
+/// could silently shift the clock. Use LuCI for zones not listed.
+const TIMEZONES: &[(&str, &str)] = &[
+    ("UTC", "UTC0"), ("Etc/UTC", "UTC0"), ("GMT", "GMT0"),
+    ("Etc/GMT", "GMT0"),
+    // Asia
+    ("Asia/Shanghai", "CST-8"), ("Asia/Chongqing", "CST-8"),
+    ("Asia/Harbin", "CST-8"), ("Asia/Taipei", "CST-8"),
+    ("Asia/Macau", "CST-8"), ("Asia/Hong_Kong", "HKT-8"),
+    ("Asia/Tokyo", "JST-9"), ("Asia/Seoul", "KST-9"),
+    ("Asia/Singapore", "SGT-8"), ("Asia/Kuala_Lumpur", "MYT-8"),
+    ("Asia/Manila", "PHT-8"), ("Asia/Jakarta", "WIB-7"),
+    ("Asia/Bangkok", "ICT-7"), ("Asia/Ho_Chi_Minh", "ICT-7"),
+    ("Asia/Kolkata", "IST-5:30"), ("Asia/Colombo", "IST-5:30"),
+    ("Asia/Kathmandu", "NPT-5:45"), ("Asia/Dhaka", "BST-6"),
+    ("Asia/Karachi", "PKT-5"), ("Asia/Dubai", "GST-4"),
+    ("Asia/Tehran", "<+0330>-3:30"),
+    ("Asia/Jerusalem", "IST-2IDT,M3.4.4/2,M10.5.0"),
+    ("Asia/Istanbul", "TRT-3"), ("Europe/Istanbul", "TRT-3"),
+    // Europe
+    ("Europe/London", "GMT0BST,M3.5.0/1,M10.5.0"),
+    ("Europe/Dublin", "IST-1GMT0,M10.5.0,M3.5.0/1"),
+    ("Europe/Paris", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Berlin", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Madrid", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Rome", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Amsterdam", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Brussels", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Vienna", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Warsaw", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Prague", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Stockholm", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Oslo", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Copenhagen", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Zurich", "CET-1CEST,M3.5.0,M10.5.0/3"),
+    ("Europe/Athens", "EET-2EEST,M3.5.0/3,M10.5.0/4"),
+    ("Europe/Helsinki", "EET-2EEST,M3.5.0/3,M10.5.0/4"),
+    ("Europe/Bucharest", "EET-2EEST,M3.5.0/3,M10.5.0/4"),
+    ("Europe/Kyiv", "EET-2EEST,M3.5.0/3,M10.5.0/4"),
+    ("Europe/Kiev", "EET-2EEST,M3.5.0/3,M10.5.0/4"),
+    ("Europe/Moscow", "MSK-3"),
+    // Americas
+    ("America/New_York", "EST5EDT,M3.2.0,M11.1.0"),
+    ("America/Toronto", "EST5EDT,M3.2.0,M11.1.0"),
+    ("America/Chicago", "CST6CDT,M3.2.0,M11.1.0"),
+    ("America/Denver", "MST7MDT,M3.2.0,M11.1.0"),
+    ("America/Phoenix", "MST7"),
+    ("America/Los_Angeles", "PST8PDT,M3.2.0,M11.1.0"),
+    ("America/Vancouver", "PST8PDT,M3.2.0,M11.1.0"),
+    ("America/Anchorage", "AKST9AKDT,M3.2.0,M11.1.0"),
+    ("Pacific/Honolulu", "HST10"),
+    ("America/Mexico_City", "CST6"),
+    ("America/Sao_Paulo", "<-03>3"),
+    ("America/Argentina/Buenos_Aires", "<-03>3"),
+    ("America/Santiago", "<-04>4<-03>,M9.1.6/24,M4.1.6/24"),
+    ("America/Lima", "<-05>5"), ("America/Bogota", "<-05>5"),
+    // Oceania / Africa
+    ("Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"),
+    ("Australia/Melbourne", "AEST-10AEDT,M10.1.0,M4.1.0/3"),
+    ("Australia/Brisbane", "AEST-10"),
+    ("Australia/Adelaide", "ACST-9:30ACDT,M10.1.0,M4.1.0/3"),
+    ("Australia/Darwin", "ACST-9:30"),
+    ("Australia/Perth", "AWST-8"),
+    ("Pacific/Auckland", "NZST-12NZDT,M9.5.0,M4.1.0/3"),
+    ("Pacific/Fiji", "<+12>-12"),
+    ("Africa/Johannesburg", "SAST-2"),
+    ("Africa/Lagos", "WAT-1"), ("Africa/Nairobi", "EAT-3"),
+];
+fn posix_timezone(zonename: &str) -> Option<&'static str> {
+    TIMEZONES.iter().find(|(z, _)| *z == zonename).map(|(_, p)| *p)
 }
 fn validate_dns_name(v: &str) -> Result<(), String> {
     if v.is_empty() || v.len() > 253 {
@@ -1455,6 +1623,113 @@ fn validate_mac(v: &str) -> Result<String, String> {
     }
     Ok(octets.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"))
 }
+// ---- stage 7 network writes ----
+fn validate_ipv4(v: &str, what: &str) -> Result<std::net::Ipv4Addr, String> {
+    let ip: std::net::Ipv4Addr = v.parse()
+        .map_err(|_| format!("{what} {v:?} is not a valid IPv4 address"))?;
+    if ip.is_unspecified() || ip.is_broadcast() || ip.is_loopback()
+        || ip.is_multicast() || ip.is_link_local() {
+        return Err(format!("{what} {v} is not a usable address"));
+    }
+    Ok(ip)
+}
+fn validate_netmask(v: &str) -> Result<std::net::Ipv4Addr, String> {
+    let ip: std::net::Ipv4Addr = v.parse()
+        .map_err(|_| format!("netmask {v:?} is not a valid IPv4 netmask"))?;
+    let bits = u32::from(ip);
+    // Contiguous ones then zeros, /8../30.
+    let ones = bits.count_ones();
+    if !(8..=30).contains(&ones) || bits != u32::MAX << (32 - ones) {
+        return Err(format!("netmask {v} is not a contiguous /8-/30 mask"));
+    }
+    Ok(ip)
+}
+fn validate_port(v: &str, what: &str) -> Result<u16, String> {
+    let n: u32 = v.parse().map_err(|_| format!("{what} {v:?} is not a port"))?;
+    if (1..=65535).contains(&n) { Ok(n as u16) }
+    else { Err(format!("{what} must be 1-65535")) }
+}
+fn validate_leasetime(v: &str) -> Result<(), String> {
+    if v == "infinite" { return Ok(()); }
+    let (num, unit) = v.split_at(v.len().saturating_sub(1));
+    let n: u32 = num.parse()
+        .map_err(|_| format!("dhcp_leasetime {v:?} invalid, want e.g. 12h"))?;
+    if n == 0 || n > 10000 || !matches!(unit, "s" | "m" | "h" | "d" | "w") {
+        return Err(format!("dhcp_leasetime {v:?} invalid, want e.g. 12h"));
+    }
+    Ok(())
+}
+fn validate_zone_policy(v: &str) -> Result<(), String> {
+    if matches!(v, "ACCEPT" | "REJECT" | "DROP") { Ok(()) }
+    else { Err("zone policy must be ACCEPT, REJECT or DROP".into()) }
+}
+/// Static WAN group; gateway must share the WAN subnet.
+fn wan_static_changes(ip: &str, mask: &str, gw: &str, dns: Option<&str>)
+    -> Result<Vec<String>, String> {
+    let ip4 = validate_ipv4(ip, "wan_ip")?;
+    let mask4 = validate_netmask(mask)?;
+    let gw4 = validate_ipv4(gw, "wan_gateway")?;
+    if u32::from(ip4) & u32::from(mask4) != u32::from(gw4) & u32::from(mask4) {
+        return Err("wan_gateway is not in the wan_ip subnet".into());
+    }
+    let mut out = vec![
+        "network.wan.proto=static".into(),
+        format!("network.wan.ipaddr={ip}"),
+        format!("network.wan.netmask={mask}"),
+        format!("network.wan.gateway={gw}"),
+    ];
+    if let Some(d) = dns {
+        validate_ipv4(d, "wan_dns")?;
+        out.push("!del network.wan.dns".into());
+        out.push(format!("!addlist network.wan.dns={d}"));
+    }
+    Ok(out)
+}
+/// PPPoE group; password is write-only and never echoed (error
+/// messages deliberately carry no value).
+fn wan_pppoe_changes(user: &str, pass: &str) -> Result<Vec<String>, String> {
+    if user.is_empty() || user.len() > 64
+        || !user.bytes().all(|b| b.is_ascii_alphanumeric()
+            || matches!(b, b'@' | b'.' | b'-' | b'_' | b'#')) {
+        return Err("wan_username invalid (1-64 chars: letters/digits/@ . - _ #)".into());
+    }
+    if pass.is_empty() || pass.len() > 64
+        || !pass.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err("wan_password must be 1-64 printable ASCII, no spaces".into());
+    }
+    Ok(vec![
+        "network.wan.proto=pppoe".into(),
+        format!("network.wan.username={user}"),
+        format!("network.wan.password={pass}"),
+    ])
+}
+/// Port-forward group -> named redirect section firewall.fwd_<name>.
+fn fwd_changes(name: &str, sport: &str, dip: &str, dport: &str, proto: &str)
+    -> Result<Vec<String>, String> {
+    validate_hostname(name)?;
+    let sport = validate_port(sport, "fwd_src_dport")?;
+    let dip4 = validate_ipv4(dip, "fwd_dest_ip")?;
+    if !dip4.is_private() {
+        return Err("fwd_dest_ip must be a private LAN address".into());
+    }
+    let dport = validate_port(dport, "fwd_dest_port")?;
+    if !matches!(proto, "tcp" | "udp" | "tcpudp") {
+        return Err("fwd_proto must be tcp, udp or tcpudp".into());
+    }
+    let sec = format!("firewall.fwd_{}", name.replace('-', "_"));
+    Ok(vec![
+        format!("{sec}=redirect"),
+        format!("{sec}.name={name}"),
+        format!("{sec}.src=wan"),
+        format!("{sec}.src_dport={sport}"),
+        format!("{sec}.dest=lan"),
+        format!("{sec}.dest_ip={dip}"),
+        format!("{sec}.dest_port={dport}"),
+        format!("{sec}.proto={proto}"),
+        format!("{sec}.target=DNAT"),
+        format!("{sec}.enabled=1"),
+    ])
+}
 /// Map one whitelisted form key to validated UCI change(s).
 /// lease_* keys are group-only and rejected here.
 fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
@@ -1466,7 +1741,13 @@ fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
         "ssid" => { validate_ssid(value)?;
             vec![format!("wireless.@wifi-iface[0].ssid={value}")] }
         "timezone" => { validate_zonename(value)?;
-            vec![format!("system.@system[0].zonename={value}")] }
+            // zonename + POSIX timezone as a pair; unknown zones
+            // are refused here, before any transaction/snapshot.
+            let posix = posix_timezone(value).ok_or_else(|| format!(
+                "timezone {value:?} not in supported list; \
+                 use a common zonename like Asia/Shanghai or set it in LuCI"))?;
+            vec![format!("system.@system[0].zonename={value}"),
+                 format!("system.@system[0].timezone={posix}")] }
         "ntp_server" => { validate_dns_name(value)?;
             vec!["!del system.ntp.server".into(),
                  format!("!addlist system.ntp.server={value}")] }
@@ -1482,8 +1763,50 @@ fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
         }
         "wifi_key" => { validate_wifi_key(value)?;
             vec![format!("wireless.@wifi-iface[0].key={value}")] }
+        "lan_netmask" => { validate_netmask(value)?;
+            vec![format!("network.lan.netmask={value}")] }
+        "dhcp_start" => {
+            let n: u32 = value.parse()
+                .map_err(|_| format!("dhcp_start {value:?} invalid"))?;
+            if !(2..=254).contains(&n) {
+                return Err("dhcp_start must be 2-254".into());
+            }
+            vec![format!("dhcp.lan.start={n}")]
+        }
+        "dhcp_limit" => {
+            let n: u32 = value.parse()
+                .map_err(|_| format!("dhcp_limit {value:?} invalid"))?;
+            if !(1..=253).contains(&n) {
+                return Err("dhcp_limit must be 1-253".into());
+            }
+            vec![format!("dhcp.lan.limit={n}")]
+        }
+        "dhcp_leasetime" => { validate_leasetime(value)?;
+            vec![format!("dhcp.lan.leasetime={value}")] }
+        "wan_proto" => {
+            if value != "dhcp" {
+                return Err("wan_proto alone only accepts dhcp; static/pppoe                             need their field groups".into());
+            }
+            vec!["network.wan.proto=dhcp".into()]
+        }
+        "zone_lan_input" | "zone_lan_output" | "zone_lan_forward"
+        | "zone_wan_input" | "zone_wan_output" | "zone_wan_forward" => {
+            validate_zone_policy(value)?;
+            let mut it = key.split('_');
+            let _ = it.next();
+            let zone = it.next().unwrap_or("");
+            let opt = it.next().unwrap_or("");
+            vec![format!("!zone {zone} {opt}={value}")]
+        }
         "lease_name" | "lease_mac" | "lease_ip" => return Err(
             "lease_name, lease_mac and lease_ip must be given together".into()),
+        "wan_ip" | "wan_netmask" | "wan_gateway" | "wan_dns" => return Err(
+            "wan_ip, wan_netmask and wan_gateway must be given together              (wan_dns optional)".into()),
+        "wan_username" | "wan_password" => return Err(
+            "wan_username and wan_password must be given together".into()),
+        "fwd_name" | "fwd_src_dport" | "fwd_dest_ip" | "fwd_dest_port"
+        | "fwd_proto" => return Err(
+            "fwd_name, fwd_src_dport, fwd_dest_ip, fwd_dest_port and              fwd_proto must be given together".into()),
         other => return Err(format!(
             "unknown key {other:?}; allowed: {APPLY_ALLOWED}")),
     })
@@ -1535,7 +1858,7 @@ fn parse_apply_body(body: &str) -> Result<Vec<String>, String> {
     let mut fields: Vec<(String, String)> = Vec::new();
     for pair in body.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=')
-            .ok_or_else(|| format!("bad form field {pair:?}, want key=value"))?;
+            .ok_or_else(|| "bad form field, want key=value".to_string())?;
         let key = url_decode(k)?;
         let value = url_decode(v)?;
         if fields.iter().any(|(k, _)| *k == key) {
@@ -1547,22 +1870,62 @@ fn parse_apply_body(body: &str) -> Result<Vec<String>, String> {
         return Err(format!("no fields given; allowed: {APPLY_ALLOWED}"));
     }
     let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let lease = [get("lease_name"), get("lease_mac"), get("lease_ip")];
-    let lease_given = lease.iter().filter(|v| v.is_some()).count();
+    // Stage 7 groups: all-or-nothing, and WAN mode is exclusive
+    // (dhcp proto vs static group vs pppoe group).
+    let group = |keys: &[&str]| keys.iter().filter(|k| get(k).is_some()).count();
+    let lease_given = group(&["lease_name", "lease_mac", "lease_ip"]);
     if lease_given != 0 && lease_given != 3 {
         return Err("lease_name, lease_mac and lease_ip must be given together".into());
     }
+    let static_given = group(&["wan_ip", "wan_netmask", "wan_gateway"]);
+    if static_given != 0 && static_given != 3 {
+        return Err("wan_ip, wan_netmask and wan_gateway must be given together".into());
+    }
+    if get("wan_dns").is_some() && static_given != 3 {
+        return Err("wan_dns only with the static WAN group".into());
+    }
+    let pppoe_given = group(&["wan_username", "wan_password"]);
+    if pppoe_given != 0 && pppoe_given != 2 {
+        return Err("wan_username and wan_password must be given together".into());
+    }
+    let fwd_given = group(&["fwd_name", "fwd_src_dport", "fwd_dest_ip",
+                             "fwd_dest_port", "fwd_proto"]);
+    if fwd_given != 0 && fwd_given != 5 {
+        return Err("fwd_name, fwd_src_dport, fwd_dest_ip, fwd_dest_port                     and fwd_proto must be given together".into());
+    }
+    let wan_modes = (get("wan_proto").is_some() as u8)
+        + (static_given == 3) as u8 + (pppoe_given == 2) as u8;
+    if wan_modes > 1 {
+        return Err("choose one WAN mode: wan_proto=dhcp, static group,                     or pppoe group".into());
+    }
     let mut changes = Vec::new();
-    let mut lease_done = false;
+    let mut done: Vec<&str> = Vec::new();
     for (key, value) in &fields {
-        if key.starts_with("lease_") {
-            if !lease_done {
-                changes.extend(lease_changes(
-                    lease[0].unwrap(), lease[1].unwrap(), lease[2].unwrap())?);
-                lease_done = true;
+        let grp = if key.starts_with("lease_") { Some("lease") }
+            else if matches!(key.as_str(), "wan_ip" | "wan_netmask"
+                             | "wan_gateway" | "wan_dns") { Some("static") }
+            else if matches!(key.as_str(), "wan_username" | "wan_password") {
+                Some("pppoe") }
+            else if key.starts_with("fwd_") { Some("fwd") }
+            else { None };
+        match grp {
+            Some(g) => {
+                if done.contains(&g) { continue; }
+                done.push(g);
+                changes.extend(match g {
+                    "lease" => lease_changes(get("lease_name").unwrap(),
+                        get("lease_mac").unwrap(), get("lease_ip").unwrap())?,
+                    "static" => wan_static_changes(get("wan_ip").unwrap(),
+                        get("wan_netmask").unwrap(), get("wan_gateway").unwrap(),
+                        get("wan_dns"))?,
+                    "pppoe" => wan_pppoe_changes(get("wan_username").unwrap(),
+                        get("wan_password").unwrap())?,
+                    _ => fwd_changes(get("fwd_name").unwrap(),
+                        get("fwd_src_dport").unwrap(), get("fwd_dest_ip").unwrap(),
+                        get("fwd_dest_port").unwrap(), get("fwd_proto").unwrap())?,
+                });
             }
-        } else {
-            changes.extend(whitelist_changes(key, value)?);
+            None => changes.extend(whitelist_changes(key, value)?),
         }
     }
     Ok(changes)
@@ -1725,7 +2088,7 @@ fn parse_sha_body(body: &str) -> Result<Option<String>, String> {
     let mut sha = None;
     for pair in body.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=')
-            .ok_or_else(|| format!("bad form field {pair:?}, want sha256=<hex>"))?;
+            .ok_or_else(|| "bad form field, want sha256=<hex>".to_string())?;
         if url_decode(k)? != "sha256" {
             return Err("unknown key; only sha256 is allowed".into());
         }
@@ -1930,65 +2293,161 @@ impl Sha256 {
     }
 }
 
-// Embedded panel: stage 2 status (GET /api/system every 3 seconds)
-// plus the stage 3 settings form. The form only POSTs whitelisted
-// fields to /api/apply; confirm/rollback buttons call the existing
-// POST endpoints. The optional token is kept in localStorage and
-// sent as X-Owrt-Token on write requests only.
+// Embedded panel (stage 7 UI): structured cards/tables rendered
+// with textContent/createElement only (no HTML string injection),
+// light/dark via prefers-color-scheme, responsive grid. The form
+// only POSTs whitelisted fields to /api/apply; secrets are
+// password inputs cleared after apply. Token in localStorage,
+// sent as X-Owrt-Token.
 const PANEL_HTML: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>owrt-ctrl 状态面板（阶段6）</title>
-<style>body{font-family:system-ui,sans-serif;margin:16px;background:#111;color:#eee}
-.card{background:#1d1d1d;border:1px solid #333;border-radius:10px;padding:12px 16px;margin:10px 0}
-h1{font-size:20px}.k{color:#9aa}.warn{color:#ffb020}.bad{color:#ff5555}.ok{color:#4caf50}
-table{border-collapse:collapse}td,th{padding:2px 14px 2px 0;text-align:left}
-label{display:block;margin:8px 0 2px;color:#9aa}
-input{background:#111;color:#eee;border:1px solid #444;border-radius:6px;padding:8px;width:100%;box-sizing:border-box}
-button{background:#2e7d32;color:#fff;border:0;border-radius:6px;padding:9px 18px;margin:10px 8px 2px 0;cursor:pointer}
-button.danger{background:#b71c1c}pre{white-space:pre-wrap;word-break:break-all;font-size:12px}button:disabled{background:#444;cursor:default}</style></head>
-<body><h1>owrt-ctrl 状态面板（阶段6 · 只读全覆盖 + 低危写 + 升级守卫）</h1>
-<div class="card" id="main">加载中…</div>
-<div class="card"><b>网络接口流量</b><div id="ifaces">加载中…</div></div>
-<div class="card"><b>网络（只读）</b><pre id="ro_net">加载中…</pre></div>
-<div class="card"><b>无线（只读，密钥不回显）</b><pre id="ro_wifi">加载中…</pre></div>
-<div class="card"><b>DHCP / 租约（只读）</b><pre id="ro_dhcp">加载中…</pre></div>
-<div class="card"><b>防火墙（只读）</b><pre id="ro_firewall">加载中…</pre></div>
-<div class="card"><b>系统日志（只读，最近100行）</b><pre id="ro_logs">加载中…</pre></div>
-<div class="card"><b>设置（只填要改的项）</b>
-<label>主机名 hostname（字母/数字/连字符，1-63）</label>
-<input id="f_hostname" maxlength="63" placeholder="例如 myrouter">
-<label>LAN IP（合法 IPv4，改错会失联，60 秒未确认自动恢复）</label>
-<input id="f_lan_ip" maxlength="15" placeholder="例如 192.168.1.1">
-<label>WiFi 名称 SSID（1-32 字节）</label>
-<input id="f_ssid" maxlength="32" placeholder="例如 MyWiFi">
-<label>时区 timezone（例如 Asia/Shanghai）</label>
-<input id="f_timezone" maxlength="64" placeholder="Asia/Shanghai">
-<label>NTP 服务器（单个主机名，替换现有列表）</label>
-<input id="f_ntp_server" maxlength="253" placeholder="例如 ntp.aliyun.com">
-<label>WiFi 信道（auto 或 1-14 / 36-165 常用信道）</label>
-<input id="f_wifi_channel" maxlength="4" placeholder="auto">
-<label>WiFi 发射功率 txpower（0-30 dBm）</label>
-<input id="f_wifi_txpower" maxlength="2" placeholder="例如 20">
-<label>WiFi 加密（psk2 / sae / psk-mixed）</label>
-<input id="f_wifi_encryption" maxlength="9" placeholder="psk2">
-<label>WiFi 密码（8-63 位，只写不回显，留空不改）</label>
-<input id="f_wifi_key" type="password" maxlength="63" autocomplete="new-password">
-<label>静态租约：名称 / MAC / IP（三项一起填）</label>
-<input id="f_lease_name" maxlength="63" placeholder="例如 printer">
-<input id="f_lease_mac" maxlength="17" placeholder="aa:bb:cc:dd:ee:ff">
-<input id="f_lease_ip" maxlength="15" placeholder="例如 192.168.1.50">
-<label>令牌（必填：路由器上 cat /etc/owrt-ctrl/token 查看，存在本浏览器）</label>
-<input id="f_token" type="password" placeholder="粘贴令牌">
-<button id="btn_apply">应用（60 秒内需确认）</button>
+<title>owrt-ctrl 状态面板（阶段7）</title>
+<style>
+:root{--bg:#f4f6f8;--card:#fff;--text:#1a1d21;--muted:#6b7280;--border:#e2e6ea;
+--accent:#16794c;--accent-text:#fff;--danger:#b3261e;--warn:#9a6a00;--ok:#16794c;
+--bad:#b3261e;--input:#fff;--chip:#eef3f0;--shadow:0 1px 3px rgba(16,24,40,.08)}
+@media (prefers-color-scheme:dark){:root{--bg:#101418;--card:#1a1f24;--text:#e8ebee;
+--muted:#9aa4ae;--border:#2c333a;--accent:#2ea36b;--warn:#ffb020;--ok:#4cc38a;
+--bad:#ff6b61;--input:#12161a;--chip:#222a31;--shadow:none}}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+margin:0;background:var(--bg);color:var(--text);font-size:15px;line-height:1.5}
+.wrap{max-width:1080px;margin:0 auto;padding:16px 14px 40px}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:6px 0 14px}
+header h1{font-size:20px;margin:0}
+.dot{width:11px;height:11px;border-radius:50%;background:var(--muted);flex:none}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}
+.sub{color:var(--muted);font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;
+padding:14px 16px;box-shadow:var(--shadow);margin:0 0 12px;overflow-x:auto}
+.grid .card{margin:0}
+.card h2{font-size:15px;margin:0 0 10px;display:flex;justify-content:space-between;align-items:center}
+.tag{font-size:11px;color:var(--muted);background:var(--chip);border-radius:20px;padding:2px 9px;font-weight:400}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+td,th{padding:4px 10px 4px 0;text-align:left;vertical-align:top;word-break:break-all}
+th{color:var(--muted);font-weight:500;white-space:nowrap}
+.k{color:var(--muted)}.warn{color:var(--warn)}.bad{color:var(--bad)}.ok{color:var(--ok)}
+.meter{height:8px;background:var(--chip);border-radius:6px;overflow:hidden;margin:4px 0 8px}
+.meter i{display:block;height:100%;background:var(--accent)}
+label{display:block;margin:10px 0 3px;color:var(--muted);font-size:13px}
+input,select{background:var(--input);color:var(--text);border:1px solid var(--border);
+border-radius:9px;padding:9px 11px;width:100%;font-size:15px}
+input:focus,select:focus{outline:2px solid var(--accent);outline-offset:0;border-color:transparent}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+@media (max-width:560px){.row,.row3{grid-template-columns:1fr}}
+fieldset{border:1px solid var(--border);border-radius:12px;padding:4px 14px 14px;margin:14px 0 0}
+legend{color:var(--muted);font-size:13px;padding:0 6px}
+button{background:var(--accent);color:var(--accent-text);border:0;border-radius:10px;
+padding:11px 20px;margin:14px 8px 2px 0;cursor:pointer;font-size:15px}
+button.danger{background:var(--danger);color:#fff}
+button:disabled{opacity:.45;cursor:default}
+pre{white-space:pre-wrap;word-break:break-all;font-size:12px;margin:0;
+max-height:320px;overflow:auto}
+#pending_box{position:sticky;top:10px;z-index:5;border:1px solid var(--warn);
+background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-shadow:var(--shadow)}
+.empty{color:var(--muted);font-size:13.5px}
+</style></head>
+<body><div class="wrap">
+<header><span class="dot" id="health_dot"></span>
+<h1>owrt-ctrl 状态面板</h1><span class="sub">阶段7 · 网络写 + 只读全覆盖 + 升级守卫（LuCI 保留）</span></header>
 <div id="pending_box" style="display:none">
-<p class="warn" id="pending_text"></p>
+<p class="warn" id="pending_text" style="margin:0"></p>
 <button id="btn_confirm">确认保留</button>
 <button id="btn_rollback" class="danger">立即回滚</button>
 </div>
+<div class="grid">
+<div class="card"><h2>系统</h2><div id="main">加载中…</div></div>
+<div class="card"><h2>网络接口流量</h2><div id="ifaces">加载中…</div></div>
+<div class="card"><h2>网络 <span class="tag">只读</span></h2><div id="ro_net">加载中…</div></div>
+<div class="card"><h2>无线 <span class="tag">密钥不回显</span></h2><div id="ro_wifi">加载中…</div></div>
+<div class="card"><h2>DHCP / 租约 <span class="tag">只读</span></h2><div id="ro_dhcp">加载中…</div></div>
+<div class="card"><h2>防火墙 <span class="tag">只读</span></h2><div id="ro_firewall">加载中…</div></div>
+</div>
+<div class="card" style="margin-top:12px"><h2>系统日志 <span class="tag">最近100行</span></h2><pre id="ro_logs">加载中…</pre></div>
+<div class="card"><h2>设置 <span class="tag">只填要改的项，应用后60秒内确认</span></h2>
+<fieldset><legend>系统</legend>
+<div class="row"><div><label>主机名 hostname</label>
+<input id="f_hostname" maxlength="63" placeholder="例如 myrouter"></div>
+<div><label>时区 timezone（常用时区，如 Asia/Shanghai）</label>
+<input id="f_timezone" maxlength="64" placeholder="Asia/Shanghai"></div></div>
+<label>NTP 服务器（单个主机名，替换现有列表）</label>
+<input id="f_ntp_server" maxlength="253" placeholder="例如 ntp.aliyun.com">
+</fieldset>
+<fieldset><legend>无线（改信道/功率/密码会断开无线客户端）</legend>
+<div class="row"><div><label>WiFi 名称 SSID</label>
+<input id="f_ssid" maxlength="32" placeholder="例如 MyWiFi"></div>
+<div><label>信道（auto 或常用信道）</label>
+<input id="f_wifi_channel" maxlength="4" placeholder="auto"></div></div>
+<div class="row3"><div><label>发射功率 txpower（0-30 dBm）</label>
+<input id="f_wifi_txpower" maxlength="2" placeholder="例如 20"></div>
+<div><label>加密</label>
+<select id="f_wifi_encryption"><option value="">不改</option>
+<option value="psk2">psk2</option><option value="sae">sae</option>
+<option value="psk-mixed">psk-mixed</option></select></div>
+<div><label>WiFi 密码（8-63位，只写不回显）</label>
+<input id="f_wifi_key" type="password" maxlength="63" autocomplete="new-password"></div></div>
+</fieldset>
+<fieldset><legend>LAN / DHCP 地址池</legend>
+<div class="row"><div><label>LAN IP（改错会失联，60秒未确认自动恢复）</label>
+<input id="f_lan_ip" maxlength="15" placeholder="例如 192.168.1.1"></div>
+<div><label>LAN 子网掩码</label>
+<input id="f_lan_netmask" maxlength="15" placeholder="255.255.255.0"></div></div>
+<div class="row3"><div><label>DHCP 起始地址段（2-254）</label>
+<input id="f_dhcp_start" maxlength="3" placeholder="100"></div>
+<div><label>DHCP 地址数量（1-253）</label>
+<input id="f_dhcp_limit" maxlength="3" placeholder="150"></div>
+<div><label>租期（如 12h / 7d / infinite）</label>
+<input id="f_dhcp_leasetime" maxlength="10" placeholder="12h"></div></div>
+<label>静态租约：名称 / MAC / IP（三项一起填）</label>
+<div class="row3"><input id="f_lease_name" maxlength="63" placeholder="例如 printer">
+<input id="f_lease_mac" maxlength="17" placeholder="aa:bb:cc:dd:ee:ff">
+<input id="f_lease_ip" maxlength="15" placeholder="192.168.1.50"></div>
+</fieldset>
+<fieldset><legend>WAN 上网方式（改错可能断网，60秒未确认自动恢复）</legend>
+<label>协议（静态/PPPoE 请填下面对应组，不要同时选）</label>
+<select id="f_wan_proto"><option value="">不改</option>
+<option value="dhcp">DHCP 自动获取</option></select>
+<label>静态 IP 组：IP / 掩码 / 网关（DNS 可选）</label>
+<div class="row"><input id="f_wan_ip" maxlength="15" placeholder="IP">
+<input id="f_wan_netmask" maxlength="15" placeholder="255.255.255.0"></div>
+<div class="row" style="margin-top:8px"><input id="f_wan_gateway" maxlength="15" placeholder="网关">
+<input id="f_wan_dns" maxlength="15" placeholder="DNS（可选）"></div>
+<label>PPPoE 组：宽带账号 / 密码（密码只写不回显）</label>
+<div class="row"><input id="f_wan_username" maxlength="64" placeholder="宽带账号">
+<input id="f_wan_password" type="password" maxlength="64" autocomplete="new-password"></div>
+</fieldset>
+<fieldset><legend>端口转发（WAN → LAN，五项一起填）</legend>
+<div class="row3"><input id="f_fwd_name" maxlength="63" placeholder="名称 如 nas">
+<input id="f_fwd_src_dport" maxlength="5" placeholder="外部端口">
+<select id="f_fwd_proto"><option value="">协议</option>
+<option value="tcp">tcp</option><option value="udp">udp</option>
+<option value="tcpudp">tcp+udp</option></select></div>
+<div class="row" style="margin-top:8px"><input id="f_fwd_dest_ip" maxlength="15" placeholder="内网 IP">
+<input id="f_fwd_dest_port" maxlength="5" placeholder="内网端口"></div>
+</fieldset>
+<fieldset><legend>防火墙区域策略（慎改 WAN 入站，改错可能暴露路由器）</legend>
+<div class="row3"><div><label>LAN 入站</label>
+<select id="f_zone_lan_input"><option value="">不改</option><option>ACCEPT</option><option>REJECT</option><option>DROP</option></select></div>
+<div><label>LAN 出站</label>
+<select id="f_zone_lan_output"><option value="">不改</option><option>ACCEPT</option><option>REJECT</option><option>DROP</option></select></div>
+<div><label>LAN 转发</label>
+<select id="f_zone_lan_forward"><option value="">不改</option><option>ACCEPT</option><option>REJECT</option><option>DROP</option></select></div></div>
+<div class="row3"><div><label>WAN 入站</label>
+<select id="f_zone_wan_input"><option value="">不改</option><option>ACCEPT</option><option>REJECT</option><option>DROP</option></select></div>
+<div><label>WAN 出站</label>
+<select id="f_zone_wan_output"><option value="">不改</option><option>ACCEPT</option><option>REJECT</option><option>DROP</option></select></div>
+<div><label>WAN 转发</label>
+<select id="f_zone_wan_forward"><option value="">不改</option><option>ACCEPT</option><option>REJECT</option><option>DROP</option></select></div></div>
+</fieldset>
+<label>令牌（必填：路由器上 cat /etc/owrt-ctrl/token 查看，存在本浏览器）</label>
+<input id="f_token" type="password" placeholder="粘贴令牌">
+<button id="btn_apply">应用（60 秒内需确认）</button>
 <p id="msg"></p>
 </div>
-<div class="card"><b>固件升级（守卫）</b>
+<div class="card"><h2>固件升级 <span class="tag">守卫</span></h2>
 <p class="k">先把固件传到路由器固定路径：scp 固件.bin root@路由器:/tmp/owrt-upgrade.bin<br>
 升级前自动校验大小/机型/可选 sha256 并跑 sysupgrade -T 测试，再快照+备份配置；有待确认事务时拒绝升级。<br><b>升级默认保留配置</b>（keep config），不提供不保留配置升级。</p>
 <p id="upgrade_info">升级文件：读取中…</p>
@@ -1998,12 +2457,25 @@ button.danger{background:#b71c1c}pre{white-space:pre-wrap;word-break:break-all;f
 <button id="btn_upgrade" class="danger">开始升级（会重启）</button>
 <p id="upgrade_msg"></p>
 </div>
-<p class="k">每 3 秒自动刷新。所有修改走事务护栏：先快照、健康探测，60 秒内不确认自动回滚。</p>
+<p class="sub">系统状态每 3 秒、只读卡每 15 秒自动刷新。所有修改走事务护栏：先快照、健康探测，60 秒内不确认自动回滚。</p>
+</div>
 <script>
 const fmtB=b=>b==null?"—":(b>1073741824?(b/1073741824).toFixed(2)+" GB":b>1048576?(b/1048576).toFixed(1)+" MB":b>1024?(b/1024).toFixed(1)+" KB":b+" B");
 const fmtKB=kb=>kb==null?"—":fmtB(kb*1024);
 const fmtUp=s=>s==null?"—":Math.floor(s/86400)+"天 "+Math.floor(s%86400/3600)+"时 "+Math.floor(s%3600/60)+"分 "+Math.floor(s%60)+"秒";
 const $=id=>document.getElementById(id);
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;
+ if(text!=null)e.textContent=text;return e;}
+function kvTable(pairs){const t=el("table");
+ for(const [k,v] of pairs){const tr=el("tr");tr.append(el("th",null,k),el("td",null,v==null||v===""?"—":String(v)));t.append(tr);}
+ return t;}
+function listTable(head,rows){if(!rows.length)return el("p","empty","无");
+ const t=el("table");const hr=el("tr");
+ for(const h of head)hr.append(el("th",null,h));t.append(hr);
+ for(const r of rows){const tr=el("tr");
+  for(const c of r)tr.append(el("td",null,c==null||c===""?"—":String(c)));t.append(tr);}
+ return t;}
+function setMsg(id,cls,text){const m=$(id);m.className=cls;m.textContent=text;}
 $("f_token").value=localStorage.getItem("owrt-ctrl-token")||"";
 $("f_token").addEventListener("change",e=>localStorage.setItem("owrt-ctrl-token",e.target.value));
 function writeHeaders(){
@@ -2018,23 +2490,29 @@ async function post(path,body){
  if(!r.ok)throw new Error(d.error||("HTTP "+r.status));
  return d;
 }
+const FIELDS=["hostname","lan_ip","ssid","timezone","ntp_server","wifi_channel",
+"wifi_txpower","wifi_encryption","wifi_key","lease_name","lease_mac","lease_ip",
+"lan_netmask","dhcp_start","dhcp_limit","dhcp_leasetime","wan_proto","wan_ip",
+"wan_netmask","wan_gateway","wan_dns","wan_username","wan_password","fwd_name",
+"fwd_src_dport","fwd_dest_ip","fwd_dest_port","fwd_proto","zone_lan_input",
+"zone_lan_output","zone_lan_forward","zone_wan_input","zone_wan_output","zone_wan_forward"];
 $("btn_apply").onclick=async()=>{
  const p=new URLSearchParams();
- for(const k of ["hostname","lan_ip","ssid","timezone","ntp_server","wifi_channel","wifi_txpower","wifi_encryption","wifi_key","lease_name","lease_mac","lease_ip"]){
+ for(const k of FIELDS){
   const v=$("f_"+k).value.trim();
   if(v)p.set(k,v);
  }
- if(![...p.keys()].length){$("msg").innerHTML="<span class='warn'>至少填一项</span>";return;}
+ if(![...p.keys()].length){setMsg("msg","warn","至少填一项");return;}
  try{
   const d=await post("/api/apply",p.toString());
-  $("f_wifi_key").value="";
-  $("msg").innerHTML="<span class='warn'>已应用，"+d.confirm_within_seconds+" 秒内点确认保留，否则自动回滚</span>";
+  $("f_wifi_key").value="";$("f_wan_password").value="";
+  setMsg("msg","warn","已应用，"+d.confirm_within_seconds+" 秒内点确认保留，否则自动回滚");
   tick();
- }catch(e){$("msg").innerHTML="<span class='bad'>应用失败："+e.message+"</span>";}
+ }catch(e){setMsg("msg","bad","应用失败："+e.message);}
 };
 $("btn_confirm").onclick=async()=>{
- try{await post("/api/confirm");$("msg").innerHTML="<span class='ok'>已确认保留</span>";tick();}
- catch(e){$("msg").innerHTML="<span class='bad'>确认失败："+e.message+"</span>";}
+ try{await post("/api/confirm");setMsg("msg","ok","已确认保留");tick();}
+ catch(e){setMsg("msg","bad","确认失败："+e.message);}
 };
 function shaBody(){
  const v=$("f_sha256").value.trim();
@@ -2043,58 +2521,108 @@ function shaBody(){
 $("btn_upgrade_check").onclick=async()=>{
  try{
   const d=await post("/api/upgrade-check",shaBody());
-  $("upgrade_msg").innerHTML="<span class='ok'>检查通过："+d.size+" 字节，机型 "+d.board+"，sha256 "+d.sha256+"（默认保留配置）</span>"+(d.pending?"<span class='warn'> 注意：有待确认事务，升级会被拒绝</span>":"")+(d.marker?"<span class='warn'> 注意：已有升级标记，升级会被拒绝</span>":"");
- }catch(e){$("upgrade_msg").innerHTML="<span class='bad'>检查失败："+e.message+"</span>";}
+  setMsg("upgrade_msg","ok","检查通过："+d.size+" 字节，机型 "+d.board+"，sha256 "+d.sha256+"（默认保留配置）"
+   +(d.pending?" 注意：有待确认事务，升级会被拒绝":"")
+   +(d.marker?" 注意：已有升级标记，升级会被拒绝":""));
+ }catch(e){setMsg("upgrade_msg","bad","检查失败："+e.message);}
 };
 $("btn_upgrade").onclick=async()=>{
  if(!confirm("确认升级？路由器将重启，默认保留配置，升级前会自动快照并备份配置。"))return;
  try{
   const d=await post("/api/upgrade",shaBody());
-  $("upgrade_msg").innerHTML="<span class='warn'>升级已启动，备份："+d.backup+"，等待重启…</span>";
- }catch(e){$("upgrade_msg").innerHTML="<span class='bad'>升级被拒绝："+e.message+"</span>";}
+  setMsg("upgrade_msg","warn","升级已启动，备份："+d.backup+"，等待重启…");
+ }catch(e){setMsg("upgrade_msg","bad","升级被拒绝："+e.message);}
 };
 $("btn_rollback").onclick=async()=>{
- try{await post("/api/rollback");$("msg").innerHTML="<span class='ok'>已回滚</span>";tick();}
- catch(e){$("msg").innerHTML="<span class='bad'>回滚失败："+e.message+"</span>";}
+ try{await post("/api/rollback");setMsg("msg","ok","已回滚");tick();}
+ catch(e){setMsg("msg","bad","回滚失败："+e.message);}
 };
 async function tick(){
  try{
   const d=await (await fetch("/api/system",{headers:writeHeaders()})).json();
   const m=d.memory||{},disk=d.disk;
-  let h="";
-  h+="<p><span class='k'>运行时间</span> "+fmtUp(d.uptime_seconds)+"</p>";
-  h+="<p><span class='k'>负载 (1/5/15分)</span> "+(d.loadavg?d.loadavg.join(" / "):"—")+"</p>";
-  h+="<p><span class='k'>内存</span> 总 "+fmtKB(m.total_kb)+" · 可用 "+fmtKB(m.available_kb)+" · 空闲 "+fmtKB(m.free_kb)+"</p>";
-  h+="<p><span class='k'>磁盘</span> "+(disk?("挂载 "+disk.mount+" · 总 "+fmtKB(disk.total_kb)+" · 已用 "+fmtKB(disk.used_kb)+" · 可用 "+fmtKB(disk.available_kb)):"—")+"</p>";
-  h+="<p><span class='k'>健康</span> <span class='"+(d.healthy?"ok":"bad")+"'>"+(d.healthy?"正常":"异常")+"</span> "+(d.health||"")+"</p>";
-  h+=d.pending?("<p class='warn'>待确认事务："+d.pending.seconds_left+" 秒后未确认将自动回滚</p>")
-              :"<p><span class='k'>待确认事务</span> 无</p>";
-  $("main").innerHTML=h;
+  const box=$("main");box.replaceChildren();
+  box.append(kvTable([
+   ["运行时间",fmtUp(d.uptime_seconds)],
+   ["负载 (1/5/15分)",d.loadavg?d.loadavg.join(" / "):null],
+   ["内存","总 "+fmtKB(m.total_kb)+" · 可用 "+fmtKB(m.available_kb)+" · 空闲 "+fmtKB(m.free_kb)],
+   ["磁盘",disk?("挂载 "+disk.mount+" · 总 "+fmtKB(disk.total_kb)+" · 已用 "+fmtKB(disk.used_kb)+" · 可用 "+fmtKB(disk.available_kb)):null],
+   ["健康",(d.healthy?"正常":"异常")+(d.health?"（"+d.health+"）":"")],
+   ["待确认事务",d.pending?(d.pending.seconds_left+" 秒后未确认将自动回滚"):"无"],
+  ]));
+  if(m.total_kb&&m.available_kb!=null){
+   const meter=el("div","meter");const bar=el("i");
+   bar.style.width=Math.min(100,Math.max(0,100*(1-m.available_kb/m.total_kb)))+"%";
+   meter.append(bar);box.append(meter);
+  }
+  $("health_dot").className="dot "+(d.healthy?"ok":"bad");
   $("pending_box").style.display=d.pending?"block":"none";
   if(d.pending)$("pending_text").textContent="待确认："+d.pending.seconds_left+" 秒后自动回滚，确认无误请点确认保留";
   $("btn_apply").disabled=!!d.pending;
   const u=d.upgrade||{};
   $("upgrade_info").textContent="升级文件 "+(u.image||"/tmp/owrt-upgrade.bin")+"："+(u.present?(u.size+" 字节"):"未上传")+(u.marker?"（已有升级标记，拒绝重复升级）":"");
   $("btn_upgrade").disabled=!!d.pending||!u.present||!!u.marker;
-  let t="<table><tr><th>接口</th><th>接收</th><th>发送</th></tr>";
-  for(const i of (d.interfaces||[])) t+="<tr><td>"+i.name+"</td><td>"+fmtB(i.rx_bytes)+"</td><td>"+fmtB(i.tx_bytes)+"</td></tr>";
-  $("ifaces").innerHTML=t+"</table>";
- }catch(e){$("main").innerHTML="<span class='bad'>读取失败："+e+"</span>";}
+  $("ifaces").replaceChildren(listTable(["接口","接收","发送"],
+   (d.interfaces||[]).map(i=>[i.name,fmtB(i.rx_bytes),fmtB(i.tx_bytes)])));
+ }catch(e){const b=$("main");b.replaceChildren(el("span","bad","读取失败："+e));}
 }
 tick();setInterval(tick,3000);
+function renderNet(d){const box=$("ro_net");box.replaceChildren();
+ if(!d.available){box.append(el("p","empty","network 配置不可读"));return;}
+ box.append(listTable(["接口","协议","设备","IP","网关","DNS"],
+  (d.interfaces||[]).map(i=>[i.name+(i.disabled?"（禁用）":""),i.proto,i.device,
+   i.ipaddr?(i.ipaddr+(i.netmask?" / "+i.netmask:"")):null,i.gateway,(i.dns||[]).join(", ")])));
+ box.append(el("p","k","默认网关："+(d.default_gateway||"—")));
+}
+function renderWifi(d){const box=$("ro_wifi");box.replaceChildren();
+ if(!d.available){box.append(el("p","empty","wireless 配置不可读"));return;}
+ box.append(listTable(["射频","信道","模式","功率","国家"],
+  (d.devices||[]).map(x=>[x.name+(x.disabled?"（禁用）":""),x.channel,x.htmode,x.txpower,x.country])));
+ box.append(listTable(["SSID","网络","加密","密钥"],
+  (d.interfaces||[]).map(x=>[(x.ssid||"—")+(x.disabled?"（禁用）":""),x.network,x.encryption,x.key_present?"已设置":"未设置"])));
+ box.append(el("p","k","已连接客户端："+(d.stations_available?(d.stations||[]).length:"不可读")));
+ if((d.stations||[]).length)box.append(listTable(["MAC","接口","信号","接收","发送"],
+  d.stations.map(s=>[s.mac,s.iface,s.signal_dbm==null?null:s.signal_dbm+" dBm",
+   s.rx_mbit==null?null:s.rx_mbit+" Mbit/s",s.tx_mbit==null?null:s.tx_mbit+" Mbit/s"])));
+}
+function renderDhcp(d){const box=$("ro_dhcp");box.replaceChildren();
+ if(!d.available){box.append(el("p","empty","dhcp 配置不可读"));return;}
+ box.append(listTable(["地址池","接口","起始","数量","租期"],
+  (d.pools||[]).map(p=>[p.name,p.interface,p.start,p.limit,p.leasetime])));
+ if((d.static_hosts||[]).length){box.append(el("p","k","静态租约"));
+  box.append(listTable(["名称","MAC","IP"],
+   d.static_hosts.map(h=>[h.name,h.mac,h.ip])));}
+ box.append(el("p","k","当前租约："+(d.leases_available?(d.leases||[]).length:"不可读")));
+ if((d.leases||[]).length)box.append(listTable(["主机","IP","MAC"],
+  d.leases.map(l=>[l.hostname,l.ip,l.mac])));
+}
+function renderFirewall(d){const box=$("ro_firewall");box.replaceChildren();
+ if(!d.available){box.append(el("p","empty","firewall 配置不可读"));return;}
+ box.append(listTable(["区域","网络","入站","出站","转发","NAT"],
+  (d.zones||[]).map(z=>[z.name,(z.network||[]).join(", "),z.input,z.output,z.forward,
+   z.masq==="1"?"开":z.masq==="0"?"关":z.masq])));
+ if((d.redirects||[]).length){box.append(el("p","k","端口转发"));
+  box.append(listTable(["名称","外部端口","内网","协议","状态"],
+   d.redirects.map(r=>[r.name,r.src_dport,
+    (r.dest_ip||"")+(r.dest_port?":"+r.dest_port:""),r.proto,
+    r.enabled==="0"?"禁用":"启用"])));}
+ if((d.rules||[]).length){box.append(el("p","k","规则 "+d.rules.length+" 条"));}
+}
+const RENDER={net:renderNet,wifi:renderWifi,dhcp:renderDhcp,firewall:renderFirewall};
 async function tickRo(){
  for(const name of ["net","wifi","dhcp","firewall","logs"]){
-  const el=$("ro_"+name);
+  const elx=$("ro_"+name);
   try{
    const r=await fetch("/api/"+name,{headers:writeHeaders()});
    const d=await r.json().catch(()=>({}));
-   el.textContent=r.ok?JSON.stringify(d,null,1):("读取失败 HTTP "+r.status+" "+(d.error||""));
-  }catch(e){el.textContent="读取失败："+e;}
+   if(!r.ok){elx.replaceChildren(el("span","bad","读取失败 HTTP "+r.status+" "+(d.error||"")));continue;}
+   if(name==="logs"){elx.textContent=d.available?(d.lines||[]).join("\n"):"日志不可读";}
+   else RENDER[name](d);
+  }catch(e){elx.replaceChildren(el("span","bad","读取失败："+e));}
  }
 }
 $("f_token").addEventListener("change",tickRo);
 tickRo();setInterval(tickRo,15000);
-
 </script></body></html>
 "#;
 
@@ -2139,7 +2667,10 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
     let mut parts = lines.next().unwrap_or("").split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
     let raw_path = parts.next().unwrap_or("/").to_string();
-    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_path.clone(), String::new()),
+    };
     if method != "GET" && method != "POST" {
         respond(&mut stream, 405, "application/json",
             "{\"error\":\"method not allowed\"}");
@@ -2229,7 +2760,7 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
         },
         ("GET", "/api/logs") => match write_gate(s) {
             Some(err) => err,
-            None => (200, "application/json", logs_json()),
+            None => (200, "application/json", logs_json_query(&query)),
         },
         ("GET", "/healthz") => (200, "text/plain", "ok\n".into()),
         ("POST", "/api/apply") => {
@@ -2783,7 +3314,7 @@ mod tests {
         let (s, _root) = temp_settings("sysjson");
         let j = system_json(&s);
         // Unreadable /proc + failing df => nulls, still valid shape.
-        assert!(j.contains("\"stage\":6"), "{j}");
+        assert!(j.contains("\"stage\":7"), "{j}");
         assert!(j.contains("\"uptime_seconds\":null"), "{j}");
         assert!(j.contains("\"loadavg\":null"), "{j}");
         assert!(j.contains("\"total_kb\":null"), "{j}");
@@ -3071,7 +3602,7 @@ mod tests {
         env::set_var("OWRT_CTRL_IW_CMD", "");
         let j = wifi_json(&s);
         env::remove_var("OWRT_CTRL_IW_CMD");
-        assert!(j.contains("\"stage\":6"), "{j}");
+        assert!(j.contains("\"stage\":7"), "{j}");
         assert!(j.contains("\"key_present\":true"), "{j}");
         assert!(!j.contains("s3cret"), "key leaked: {j}");
         let _ = fs::remove_dir_all(&root);
@@ -3109,7 +3640,7 @@ mod tests {
         env::set_var("OWRT_CTRL_LOG_CMD", "");
         env::set_var("OWRT_CTRL_LEASES_FILE", root.join("no-leases").to_str().unwrap());
         for j in [net_json(&s), wifi_json(&s), dhcp_json(&s), firewall_json(&s), logs_json()] {
-            assert!(j.contains("\"stage\":6"), "{j}");
+            assert!(j.contains("\"stage\":7"), "{j}");
             assert!(j.contains("\"available\":false"), "{j}");
         }
         env::remove_var("OWRT_CTRL_IW_CMD");
@@ -3123,14 +3654,17 @@ mod tests {
             assert!(PANEL_HTML.contains(id), "missing {id}");
         }
         assert!(PANEL_HTML.contains("/api/\"+name"));
-        assert!(PANEL_HTML.contains("el.textContent"));
+        assert!(PANEL_HTML.contains("textContent"));
+        // Stage 7 UI: no HTML-string injection anywhere.
+        assert!(!PANEL_HTML.contains("innerHTML"));
     }
 
     // ---- stage 6 low-risk writes ----
     #[test]
     fn stage6_whitelist_accepts_and_rejects() {
-        assert_eq!(whitelist_change("timezone", "Asia/Shanghai").unwrap(),
-            "system.@system[0].zonename=Asia/Shanghai");
+        assert_eq!(whitelist_changes("timezone", "Asia/Shanghai").unwrap(),
+            vec!["system.@system[0].zonename=Asia/Shanghai".to_string(),
+                 "system.@system[0].timezone=CST-8".to_string()]);
         assert_eq!(whitelist_changes("ntp_server", "ntp.aliyun.com").unwrap(),
             vec!["!del system.ntp.server".to_string(),
                  "!addlist system.ntp.server=ntp.aliyun.com".to_string()]);
@@ -3156,6 +3690,51 @@ mod tests {
         assert!(validate_wifi_key(&"x".repeat(64)).is_err());
     }
     #[test]
+    fn timezone_writes_zonename_and_posix_pair() {
+        // Known zones: both options, DST rules included.
+        for (zone, posix) in [
+            ("Asia/Shanghai", "CST-8"), ("Asia/Chongqing", "CST-8"),
+            ("Asia/Hong_Kong", "HKT-8"), ("Asia/Taipei", "CST-8"),
+            ("Asia/Tokyo", "JST-9"), ("Asia/Seoul", "KST-9"),
+            ("Asia/Singapore", "SGT-8"), ("Asia/Kolkata", "IST-5:30"),
+            ("Europe/London", "GMT0BST,M3.5.0/1,M10.5.0"),
+            ("Europe/Paris", "CET-1CEST,M3.5.0,M10.5.0/3"),
+            ("Europe/Berlin", "CET-1CEST,M3.5.0,M10.5.0/3"),
+            ("America/New_York", "EST5EDT,M3.2.0,M11.1.0"),
+            ("America/Chicago", "CST6CDT,M3.2.0,M11.1.0"),
+            ("America/Denver", "MST7MDT,M3.2.0,M11.1.0"),
+            ("America/Los_Angeles", "PST8PDT,M3.2.0,M11.1.0"),
+            ("Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"),
+            ("UTC", "UTC0"),
+        ] {
+            assert_eq!(whitelist_changes("timezone", zone).unwrap(), vec![
+                format!("system.@system[0].zonename={zone}"),
+                format!("system.@system[0].timezone={posix}"),
+            ], "{zone}");
+        }
+        // Unknown but well-formed zones: rejected, never half-written.
+        for zone in ["Asia/Nowhere", "Europe/Nowhere", "Mars/Olympus",
+                     "Asia/Urumqi", "CST-8"] {
+            let e = whitelist_changes("timezone", zone).unwrap_err();
+            assert!(e.contains("not in supported list"), "{zone}: {e}");
+        }
+        // Illegal input still rejected by format validation.
+        for zone in ["../etc", "Asia//Shanghai", "Asia/Shang hai",
+                     "", "Asia/Shanghai;reboot"] {
+            assert!(whitelist_changes("timezone", zone).is_err(), "{zone:?}");
+        }
+        // Table sanity: unique keys, POSIX values shell/space-free
+        // (they travel as one `uci set` argument).
+        let mut seen = std::collections::HashSet::new();
+        for (zone, posix) in TIMEZONES {
+            assert!(seen.insert(zone), "duplicate {zone}");
+            assert!(validate_zonename(zone).is_ok(), "{zone}");
+            assert!(!posix.is_empty() && !posix.contains(char::is_whitespace),
+                "{zone} -> {posix:?}");
+        }
+        assert!(TIMEZONES.len() >= 60);
+    }
+    #[test]
     fn stage6_lease_group() {
         let c = parse_apply_body(
             "lease_name=my-printer&lease_mac=AA:BB:CC:DD:EE:FF&lease_ip=192.168.1.50").unwrap();
@@ -3173,7 +3752,8 @@ mod tests {
         // Mixed with a simple key keeps input order.
         let c = parse_apply_body("timezone=UTC&lease_name=a&lease_mac=aa:bb:cc:dd:ee:01&lease_ip=10.0.0.9").unwrap();
         assert_eq!(c[0], "system.@system[0].zonename=UTC");
-        assert_eq!(c.len(), 5);
+        assert_eq!(c[1], "system.@system[0].timezone=UTC0");
+        assert_eq!(c.len(), 6);
     }
     #[test]
     fn stage6_panel_fields_and_key_write_only() {
@@ -3183,6 +3763,96 @@ mod tests {
         }
         assert!(PANEL_HTML.contains("只写不回显"));
         assert!(PANEL_HTML.contains("type=\"password\""));
+    }
+
+    // ---- stage 7 network writes + UI + fixes ----
+    #[test]
+    fn stage7_whitelist_accepts_and_rejects() {
+        assert_eq!(whitelist_change("wan_proto", "dhcp").unwrap(),
+            "network.wan.proto=dhcp");
+        assert_eq!(whitelist_change("lan_netmask", "255.255.255.0").unwrap(),
+            "network.lan.netmask=255.255.255.0");
+        assert_eq!(whitelist_change("dhcp_start", "100").unwrap(),
+            "dhcp.lan.start=100");
+        assert_eq!(whitelist_change("dhcp_leasetime", "12h").unwrap(),
+            "dhcp.lan.leasetime=12h");
+        assert_eq!(whitelist_change("zone_wan_input", "REJECT").unwrap(),
+            "!zone wan input=REJECT");
+        for (k, v) in [("wan_proto", "static"), ("wan_proto", "pppoe"),
+                       ("lan_netmask", "255.255.0.255"),
+                       ("lan_netmask", "255.255.255.254"),
+                       ("dhcp_start", "1"), ("dhcp_start", "255"),
+                       ("dhcp_limit", "0"), ("dhcp_limit", "254"),
+                       ("dhcp_leasetime", "12x"), ("dhcp_leasetime", "0h"),
+                       ("dhcp_leasetime", "h"),
+                       ("zone_lan_input", "accept"),
+                       ("zone_wan_forward", "ALLOW"),
+                       ("wan_ip", "1.2.3.4"), ("fwd_name", "nas")] {
+            assert!(whitelist_changes(k, v).is_err(), "{k}={v:?}");
+        }
+    }
+    #[test]
+    fn stage7_groups() {
+        let c = parse_apply_body(
+            "wan_ip=203.0.113.10&wan_netmask=255.255.255.0&wan_gateway=203.0.113.1&wan_dns=8.8.8.8").unwrap();
+        assert_eq!(c[0], "network.wan.proto=static");
+        assert!(c.contains(&"!addlist network.wan.dns=8.8.8.8".to_string()));
+        // Gateway outside subnet rejected; partial group rejected.
+        assert!(parse_apply_body(
+            "wan_ip=203.0.113.10&wan_netmask=255.255.255.0&wan_gateway=198.51.100.1").is_err());
+        assert!(parse_apply_body("wan_ip=203.0.113.10&wan_gateway=203.0.113.1").is_err());
+        assert!(parse_apply_body("wan_dns=8.8.8.8").is_err());
+        // PPPoE group; password never in error text.
+        let c = parse_apply_body("wan_username=user@isp&wan_password=s3cret!").unwrap();
+        assert_eq!(c[0], "network.wan.proto=pppoe");
+        let e = parse_apply_body("wan_username=user&wan_password=has space").unwrap_err();
+        assert!(!e.contains("has space"));
+        assert!(parse_apply_body("wan_username=only").is_err());
+        // WAN modes are exclusive.
+        assert!(parse_apply_body(
+            "wan_proto=dhcp&wan_username=u&wan_password=p").is_err());
+        // Port forward group.
+        let c = parse_apply_body(
+            "fwd_name=my-nas&fwd_src_dport=8080&fwd_dest_ip=192.168.1.50&fwd_dest_port=80&fwd_proto=tcp").unwrap();
+        assert_eq!(c[0], "firewall.fwd_my_nas=redirect");
+        assert!(c.contains(&"firewall.fwd_my_nas.target=DNAT".to_string()));
+        assert!(parse_apply_body(
+            "fwd_name=nas&fwd_src_dport=0&fwd_dest_ip=192.168.1.50&fwd_dest_port=80&fwd_proto=tcp").is_err());
+        assert!(parse_apply_body(
+            "fwd_name=nas&fwd_src_dport=8080&fwd_dest_ip=8.8.8.8&fwd_dest_port=80&fwd_proto=tcp").is_err());
+        assert!(parse_apply_body("fwd_name=nas&fwd_src_dport=8080").is_err());
+    }
+    #[test]
+    fn stage7_panel_fields_and_ui() {
+        for f in ["wan_proto","wan_ip","wan_netmask","wan_gateway","wan_dns",
+                  "wan_username","wan_password","lan_netmask","dhcp_start",
+                  "dhcp_limit","dhcp_leasetime","fwd_name","fwd_src_dport",
+                  "fwd_dest_ip","fwd_dest_port","fwd_proto","zone_lan_input",
+                  "zone_wan_input","zone_wan_forward"] {
+            assert!(PANEL_HTML.contains(&format!("f_{f}")), "missing {f}");
+        }
+        assert!(PANEL_HTML.contains("prefers-color-scheme"));
+        assert!(PANEL_HTML.contains("createElement"));
+        assert!(!PANEL_HTML.contains("innerHTML"));
+        assert!(PANEL_HTML.contains("阶段7"));
+    }
+    #[test]
+    fn stage7_logs_query_and_lease_filter() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let script = env::temp_dir()
+            .join(format!("owrt-ctrl-logtest-{}.sh", std::process::id()));
+        fs::write(&script,
+            "#!/bin/sh\nprintf 'alpha one\\nBeta two\\nalpha three\\n'\n").unwrap();
+        fs::set_permissions(&script,
+            fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_LOG_CMD", format!("sh {}", script.display()));
+        let j = logs_json_query("limit=2&filter=ALPHA");
+        assert!(j.contains("\"limit\":2"), "{j}");
+        assert!(j.contains("alpha three") && !j.contains("Beta"), "{j}"); // parse_logs keeps last N
+        let j = logs_json_query("limit=99999");
+        assert!(j.contains("\"limit\":500"), "{j}");
+        env::remove_var("OWRT_CTRL_LOG_CMD");
+        let _ = fs::remove_file(&script);
     }
 
     // ---- stage 6 fix (0.6.1): secret redaction + reload map ----
