@@ -6,3 +6,5 @@ config owrt-ctrl 'main'
 	# preserved across sysupgrade); read it with: cat /etc/owrt-ctrl/token
 	# Set a value here to pin your own token instead. No spaces.
 	option token ''
+	# Stage 4 upgrade guard: upload firmware to /tmp/owrt-upgrade.bin
+	# (scp), then panel button or: owrt-ctrl upgrade-check / upgrade --yes

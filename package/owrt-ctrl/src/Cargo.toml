@@ -1,9 +1,9 @@
 [package]
 name = "owrt-ctrl"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "GPL-2.0-only"
-description = "Rust control plane beside official OpenWrt base: transactional UCI config with snapshot, health probe and timed auto-rollback (stage 5: + read-only full coverage)"
+description = "Rust control plane beside official OpenWrt base: transactional UCI config with snapshot, health probe and timed auto-rollback (stage 6: + low-risk writes)"
 
 # Zero external crates on purpose: small static musl binary, low RSS on router.
 [dependencies]

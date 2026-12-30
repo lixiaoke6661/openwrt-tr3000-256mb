@@ -1,4 +1,4 @@
-//! owrt-ctrl stage 5: transactional config engine (stage 1) + status
+//! owrt-ctrl stage 6: transactional config engine (stage 1) + status
 //! panel (stage 2) + controlled writes, beside the official OpenWrt
 //! base (kernel/drivers/procd/netifd/hostapd/fw4/dnsmasq/ubus/
 //! sysupgrade stay untouched). Rust only orchestrates via uci + init.d.
@@ -47,7 +47,13 @@
 //! lease file, /proc/net/route, `iw station dump` and `logread`;
 //! every source degrades to available:false / empty lists instead
 //! of failing. Secrets are never emitted: wifi key/psk/password
-//! options only surface as key_present:true. No new write paths.
+//! options only surface as key_present:true. Stage 6 (0.6.0) adds low-risk
+//! writes to the same whitelist/transaction: timezone (zonename),
+//! NTP server (list replaced via delete+add_list), wifi channel /
+//! txpower / encryption / key (key is write-only, never echoed),
+//! and a static DHCP lease (lease_name+lease_mac+lease_ip as a
+//! group, named section dhcp.host_<name>). No WAN/firewall writes
+//! yet (stage 7); LuCI still retained.
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -688,6 +694,24 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
     let mut expected_lan_ip: Option<String> = None;
     let mut do_apply = || -> Result<(), String> {
         for ch in changes {
+            // Stage 6 list ops (internal, whitelist-generated only):
+            // "!del cfg.sec.key" (tolerate missing) and
+            // "!addlist cfg.sec.key=value" for UCI list options
+            // such as system.ntp.server. Plain changes stay set.
+            if let Some(target) = ch.strip_prefix("!del ") {
+                let _ = run_cmd(&s.uci, &["delete", target]);
+                let cfg = target.split('.').next().unwrap_or("").to_string();
+                if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
+                continue;
+            }
+            if let Some(rest) = ch.strip_prefix("!addlist ") {
+                let (key, _) = rest.split_once('=')
+                    .ok_or_else(|| format!("bad change {ch:?}, want key=value"))?;
+                run_cmd(&s.uci, &["add_list", rest])?;
+                let cfg = key.split('.').next().unwrap_or("").to_string();
+                if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
+                continue;
+            }
             let (key, val) = ch.split_once('=')
                 .ok_or_else(|| format!("bad change {ch:?}, want key=value"))?;
             if key == "network.lan.ipaddr" { expected_lan_ip = Some(val.to_string()); }
@@ -871,7 +895,7 @@ fn status_json(s: &Settings) -> String {
             uptime_now().map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(0)),
         None => "null".to_string(),
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
         ok, esc(&why), pending, upgrade_json(s))
 }
 
@@ -972,7 +996,7 @@ fn system_json(s: &Settings) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"service\":\"owrt-ctrl\",\"stage\":5,\"uptime_seconds\":{},\
+        "{{\"service\":\"owrt-ctrl\",\"stage\":6,\"uptime_seconds\":{},\
          \"loadavg\":{load_json},\
          \"memory\":{{\"total_kb\":{},\"free_kb\":{},\"available_kb\":{}}},\
          \"disk\":{disk_json},\"interfaces\":[{ifaces_json}],\
@@ -1200,7 +1224,7 @@ fn net_json(s: &Settings) -> String {
         .map(|(n, rx, tx)| format!(
             "{{\"name\":\"{}\",\"rx_bytes\":{rx},\"tx_bytes\":{tx}}}", esc(n)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
         secs.is_some(), jstr(gateway.as_deref()))
 }
 
@@ -1227,7 +1251,7 @@ fn wifi_json(s: &Settings) -> String {
         esc(&st.mac), jnum(st.signal_dbm), jnum(st.rx_mbit),
         jnum(st.tx_mbit), jnum(st.connected_seconds)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
         secs.is_some(), stations_text.is_some())
 }
 
@@ -1253,7 +1277,7 @@ fn dhcp_json(s: &Settings) -> String {
         "{{\"expiry\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"hostname\":\"{}\"}}",
         l.expiry, esc(&l.mac), esc(&l.ip), esc(&l.hostname)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
         secs.is_some(), leases_text.is_some())
 }
 
@@ -1269,7 +1293,7 @@ fn firewall_json(s: &Settings) -> String {
                 })
             .collect::<Vec<_>>().join(",")).unwrap_or_default()
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
         secs.is_some(),
         pick("defaults", &["input", "output", "forward", "syn_flood"]),
         pick("zone", &["name", "input", "output", "forward", "masq", "mtu_fix"]),
@@ -1283,7 +1307,7 @@ fn logs_json() -> String {
     let lines = text.as_deref().map(|t| parse_logs(t, 100)).unwrap_or_default();
     let lines_json = lines.iter()
         .map(|l| format!("\"{}\"", esc(l))).collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":5,\"available\":{},\"lines\":[{lines_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":6,\"available\":{},\"lines\":[{lines_json}]}}",
         text.is_some())
 }
 
@@ -1326,18 +1350,128 @@ fn validate_ssid(v: &str) -> Result<(), String> {
     }
     Ok(())
 }
-/// Map one whitelisted form key to a validated `uci key=value` change.
-fn whitelist_change(key: &str, value: &str) -> Result<String, String> {
-    match key {
-        "hostname" => { validate_hostname(value)?;
-            Ok(format!("system.@system[0].hostname={value}")) }
-        "lan_ip" => { validate_lan_ip(value)?;
-            Ok(format!("network.lan.ipaddr={value}")) }
-        "ssid" => { validate_ssid(value)?;
-            Ok(format!("wireless.@wifi-iface[0].ssid={value}")) }
-        other => Err(format!(
-            "unknown key {other:?}; allowed: hostname, lan_ip, ssid")),
+const APPLY_ALLOWED: &str = "hostname, lan_ip, ssid, timezone, ntp_server, \
+    wifi_channel, wifi_txpower, wifi_encryption, wifi_key, \
+    lease_name+lease_mac+lease_ip (group)";
+
+fn validate_zonename(v: &str) -> Result<(), String> {
+    if v.is_empty() || v.len() > 64 {
+        return Err("timezone must be 1-64 characters".into());
     }
+    let parts: Vec<&str> = v.split('/').collect();
+    if parts.len() > 3 || parts.iter().any(|p| p.is_empty()
+        || !p.bytes().all(|b| b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'-' | b'+'))) {
+        return Err(format!("timezone {v:?} is not a zonename like Asia/Shanghai"));
+    }
+    Ok(())
+}
+fn validate_dns_name(v: &str) -> Result<(), String> {
+    if v.is_empty() || v.len() > 253 {
+        return Err("ntp_server must be a hostname".into());
+    }
+    for label in v.split('.') {
+        if label.is_empty() || label.len() > 63
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || label.starts_with('-') || label.ends_with('-') {
+            return Err(format!("ntp_server {v:?} is not a valid hostname"));
+        }
+    }
+    Ok(())
+}
+fn validate_wifi_channel(v: &str) -> Result<String, String> {
+    if v == "auto" { return Ok("auto".into()); }
+    let n: u32 = v.parse().map_err(|_| format!("wifi_channel {v:?} invalid"))?;
+    const CH: &[u32] = &[1,2,3,4,5,6,7,8,9,10,11,12,13,14,
+        36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,
+        132,136,140,144,149,153,157,161,165];
+    if CH.contains(&n) { Ok(n.to_string()) }
+    else { Err(format!("wifi_channel {n} not in allowed channel list")) }
+}
+fn validate_txpower(v: &str) -> Result<String, String> {
+    let n: u32 = v.parse().map_err(|_| format!("wifi_txpower {v:?} invalid"))?;
+    if n <= 30 { Ok(n.to_string()) }
+    else { Err("wifi_txpower must be 0-30 dBm".into()) }
+}
+fn validate_wifi_key(v: &str) -> Result<(), String> {
+    // WPA passphrase: write-only, never echoed in any response/log.
+    if v.len() < 8 || v.len() > 63 {
+        return Err("wifi_key must be 8-63 characters".into());
+    }
+    if !v.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err("wifi_key must be printable ASCII".into());
+    }
+    Ok(())
+}
+fn validate_mac(v: &str) -> Result<String, String> {
+    let parts: Vec<&str> = v.split(':').collect();
+    if parts.len() != 6 {
+        return Err(format!("lease_mac {v:?} is not a MAC address"));
+    }
+    let mut octets = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        if p.len() != 2 { return Err(format!("lease_mac {v:?} is not a MAC address")); }
+        octets[i] = u8::from_str_radix(p, 16)
+            .map_err(|_| format!("lease_mac {v:?} is not a MAC address"))?;
+    }
+    if octets == [0; 6] || octets[0] & 1 == 1 {
+        return Err("lease_mac must be a unicast MAC address".into());
+    }
+    Ok(octets.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"))
+}
+/// Map one whitelisted form key to validated UCI change(s).
+/// lease_* keys are group-only and rejected here.
+fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
+    Ok(match key {
+        "hostname" => { validate_hostname(value)?;
+            vec![format!("system.@system[0].hostname={value}")] }
+        "lan_ip" => { validate_lan_ip(value)?;
+            vec![format!("network.lan.ipaddr={value}")] }
+        "ssid" => { validate_ssid(value)?;
+            vec![format!("wireless.@wifi-iface[0].ssid={value}")] }
+        "timezone" => { validate_zonename(value)?;
+            vec![format!("system.@system[0].zonename={value}")] }
+        "ntp_server" => { validate_dns_name(value)?;
+            vec!["!del system.ntp.server".into(),
+                 format!("!addlist system.ntp.server={value}")] }
+        "wifi_channel" => vec![format!(
+            "wireless.@wifi-device[0].channel={}", validate_wifi_channel(value)?)],
+        "wifi_txpower" => vec![format!(
+            "wireless.@wifi-device[0].txpower={}", validate_txpower(value)?)],
+        "wifi_encryption" => {
+            if !matches!(value, "psk2" | "sae" | "psk-mixed") {
+                return Err("wifi_encryption must be psk2, sae or psk-mixed".into());
+            }
+            vec![format!("wireless.@wifi-iface[0].encryption={value}")]
+        }
+        "wifi_key" => { validate_wifi_key(value)?;
+            vec![format!("wireless.@wifi-iface[0].key={value}")] }
+        "lease_name" | "lease_mac" | "lease_ip" => return Err(
+            "lease_name, lease_mac and lease_ip must be given together".into()),
+        other => return Err(format!(
+            "unknown key {other:?}; allowed: {APPLY_ALLOWED}")),
+    })
+}
+/// Single-change convenience (stage 3 keys / tests).
+#[cfg(test)]
+fn whitelist_change(key: &str, value: &str) -> Result<String, String> {
+    let mut v = whitelist_changes(key, value)?;
+    if v.len() == 1 { Ok(v.remove(0)) }
+    else { Err(format!("key {key:?} expands to multiple changes")) }
+}
+/// Static lease group -> named section dhcp.host_<name> (update in
+/// place if it already exists; rollback restores the whole file).
+fn lease_changes(name: &str, mac: &str, ip: &str) -> Result<Vec<String>, String> {
+    validate_hostname(name)?;
+    let mac = validate_mac(mac)?;
+    validate_lan_ip(ip)?;
+    let sec = format!("dhcp.host_{}", name.replace('-', "_"));
+    Ok(vec![
+        format!("{sec}=host"),
+        format!("{sec}.name={name}"),
+        format!("{sec}.mac={mac}"),
+        format!("{sec}.ip={ip}"),
+    ])
 }
 fn url_decode(s: &str) -> Result<String, String> {
     let bytes = s.as_bytes();
@@ -1362,21 +1496,38 @@ fn url_decode(s: &str) -> Result<String, String> {
 /// UCI changes. Empty body, unknown/duplicate keys and invalid
 /// values are all rejected here, before any transaction starts.
 fn parse_apply_body(body: &str) -> Result<Vec<String>, String> {
-    let mut changes = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut fields: Vec<(String, String)> = Vec::new();
     for pair in body.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=')
             .ok_or_else(|| format!("bad form field {pair:?}, want key=value"))?;
         let key = url_decode(k)?;
         let value = url_decode(v)?;
-        if seen.contains(&key) {
+        if fields.iter().any(|(k, _)| *k == key) {
             return Err(format!("duplicate key {key:?}"));
         }
-        seen.push(key.clone());
-        changes.push(whitelist_change(&key, &value)?);
+        fields.push((key, value));
     }
-    if changes.is_empty() {
-        return Err("no fields given; allowed: hostname, lan_ip, ssid".into());
+    if fields.is_empty() {
+        return Err(format!("no fields given; allowed: {APPLY_ALLOWED}"));
+    }
+    let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let lease = [get("lease_name"), get("lease_mac"), get("lease_ip")];
+    let lease_given = lease.iter().filter(|v| v.is_some()).count();
+    if lease_given != 0 && lease_given != 3 {
+        return Err("lease_name, lease_mac and lease_ip must be given together".into());
+    }
+    let mut changes = Vec::new();
+    let mut lease_done = false;
+    for (key, value) in &fields {
+        if key.starts_with("lease_") {
+            if !lease_done {
+                changes.extend(lease_changes(
+                    lease[0].unwrap(), lease[1].unwrap(), lease[2].unwrap())?);
+                lease_done = true;
+            }
+        } else {
+            changes.extend(whitelist_changes(key, value)?);
+        }
     }
     Ok(changes)
 }
@@ -1751,7 +1902,7 @@ impl Sha256 {
 const PANEL_HTML: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>owrt-ctrl 状态面板（阶段5）</title>
+<title>owrt-ctrl 状态面板（阶段6）</title>
 <style>body{font-family:system-ui,sans-serif;margin:16px;background:#111;color:#eee}
 .card{background:#1d1d1d;border:1px solid #333;border-radius:10px;padding:12px 16px;margin:10px 0}
 h1{font-size:20px}.k{color:#9aa}.warn{color:#ffb020}.bad{color:#ff5555}.ok{color:#4caf50}
@@ -1760,7 +1911,7 @@ label{display:block;margin:8px 0 2px;color:#9aa}
 input{background:#111;color:#eee;border:1px solid #444;border-radius:6px;padding:8px;width:100%;box-sizing:border-box}
 button{background:#2e7d32;color:#fff;border:0;border-radius:6px;padding:9px 18px;margin:10px 8px 2px 0;cursor:pointer}
 button.danger{background:#b71c1c}pre{white-space:pre-wrap;word-break:break-all;font-size:12px}button:disabled{background:#444;cursor:default}</style></head>
-<body><h1>owrt-ctrl 状态面板（阶段5 · 只读全覆盖 + 受控写 + 升级守卫）</h1>
+<body><h1>owrt-ctrl 状态面板（阶段6 · 只读全覆盖 + 低危写 + 升级守卫）</h1>
 <div class="card" id="main">加载中…</div>
 <div class="card"><b>网络接口流量</b><div id="ifaces">加载中…</div></div>
 <div class="card"><b>网络（只读）</b><pre id="ro_net">加载中…</pre></div>
@@ -1775,6 +1926,22 @@ button.danger{background:#b71c1c}pre{white-space:pre-wrap;word-break:break-all;f
 <input id="f_lan_ip" maxlength="15" placeholder="例如 192.168.1.1">
 <label>WiFi 名称 SSID（1-32 字节）</label>
 <input id="f_ssid" maxlength="32" placeholder="例如 MyWiFi">
+<label>时区 timezone（例如 Asia/Shanghai）</label>
+<input id="f_timezone" maxlength="64" placeholder="Asia/Shanghai">
+<label>NTP 服务器（单个主机名，替换现有列表）</label>
+<input id="f_ntp_server" maxlength="253" placeholder="例如 ntp.aliyun.com">
+<label>WiFi 信道（auto 或 1-14 / 36-165 常用信道）</label>
+<input id="f_wifi_channel" maxlength="4" placeholder="auto">
+<label>WiFi 发射功率 txpower（0-30 dBm）</label>
+<input id="f_wifi_txpower" maxlength="2" placeholder="例如 20">
+<label>WiFi 加密（psk2 / sae / psk-mixed）</label>
+<input id="f_wifi_encryption" maxlength="9" placeholder="psk2">
+<label>WiFi 密码（8-63 位，只写不回显，留空不改）</label>
+<input id="f_wifi_key" type="password" maxlength="63" autocomplete="new-password">
+<label>静态租约：名称 / MAC / IP（三项一起填）</label>
+<input id="f_lease_name" maxlength="63" placeholder="例如 printer">
+<input id="f_lease_mac" maxlength="17" placeholder="aa:bb:cc:dd:ee:ff">
+<input id="f_lease_ip" maxlength="15" placeholder="例如 192.168.1.50">
 <label>令牌（必填：路由器上 cat /etc/owrt-ctrl/token 查看，存在本浏览器）</label>
 <input id="f_token" type="password" placeholder="粘贴令牌">
 <button id="btn_apply">应用（60 秒内需确认）</button>
@@ -1817,13 +1984,14 @@ async function post(path,body){
 }
 $("btn_apply").onclick=async()=>{
  const p=new URLSearchParams();
- for(const k of ["hostname","lan_ip","ssid"]){
+ for(const k of ["hostname","lan_ip","ssid","timezone","ntp_server","wifi_channel","wifi_txpower","wifi_encryption","wifi_key","lease_name","lease_mac","lease_ip"]){
   const v=$("f_"+k).value.trim();
   if(v)p.set(k,v);
  }
  if(![...p.keys()].length){$("msg").innerHTML="<span class='warn'>至少填一项</span>";return;}
  try{
   const d=await post("/api/apply",p.toString());
+  $("f_wifi_key").value="";
   $("msg").innerHTML="<span class='warn'>已应用，"+d.confirm_within_seconds+" 秒内点确认保留，否则自动回滚</span>";
   tick();
  }catch(e){$("msg").innerHTML="<span class='bad'>应用失败："+e.message+"</span>";}
@@ -2579,7 +2747,7 @@ mod tests {
         let (s, _root) = temp_settings("sysjson");
         let j = system_json(&s);
         // Unreadable /proc + failing df => nulls, still valid shape.
-        assert!(j.contains("\"stage\":5"), "{j}");
+        assert!(j.contains("\"stage\":6"), "{j}");
         assert!(j.contains("\"uptime_seconds\":null"), "{j}");
         assert!(j.contains("\"loadavg\":null"), "{j}");
         assert!(j.contains("\"total_kb\":null"), "{j}");
@@ -2867,7 +3035,7 @@ mod tests {
         env::set_var("OWRT_CTRL_IW_CMD", "");
         let j = wifi_json(&s);
         env::remove_var("OWRT_CTRL_IW_CMD");
-        assert!(j.contains("\"stage\":5"), "{j}");
+        assert!(j.contains("\"stage\":6"), "{j}");
         assert!(j.contains("\"key_present\":true"), "{j}");
         assert!(!j.contains("s3cret"), "key leaked: {j}");
         let _ = fs::remove_dir_all(&root);
@@ -2905,7 +3073,7 @@ mod tests {
         env::set_var("OWRT_CTRL_LOG_CMD", "");
         env::set_var("OWRT_CTRL_LEASES_FILE", root.join("no-leases").to_str().unwrap());
         for j in [net_json(&s), wifi_json(&s), dhcp_json(&s), firewall_json(&s), logs_json()] {
-            assert!(j.contains("\"stage\":5"), "{j}");
+            assert!(j.contains("\"stage\":6"), "{j}");
             assert!(j.contains("\"available\":false"), "{j}");
         }
         env::remove_var("OWRT_CTRL_IW_CMD");
@@ -2920,6 +3088,65 @@ mod tests {
         }
         assert!(PANEL_HTML.contains("/api/\"+name"));
         assert!(PANEL_HTML.contains("el.textContent"));
+    }
+
+    // ---- stage 6 low-risk writes ----
+    #[test]
+    fn stage6_whitelist_accepts_and_rejects() {
+        assert_eq!(whitelist_change("timezone", "Asia/Shanghai").unwrap(),
+            "system.@system[0].zonename=Asia/Shanghai");
+        assert_eq!(whitelist_changes("ntp_server", "ntp.aliyun.com").unwrap(),
+            vec!["!del system.ntp.server".to_string(),
+                 "!addlist system.ntp.server=ntp.aliyun.com".to_string()]);
+        assert_eq!(whitelist_change("wifi_channel", "auto").unwrap(),
+            "wireless.@wifi-device[0].channel=auto");
+        assert_eq!(whitelist_change("wifi_channel", "36").unwrap(),
+            "wireless.@wifi-device[0].channel=36");
+        assert_eq!(whitelist_change("wifi_txpower", "20").unwrap(),
+            "wireless.@wifi-device[0].txpower=20");
+        assert_eq!(whitelist_change("wifi_encryption", "sae").unwrap(),
+            "wireless.@wifi-iface[0].encryption=sae");
+        assert!(whitelist_change("wifi_key", "correct horse").is_ok());
+        for (k, v) in [("timezone", "../etc"), ("timezone", "Asia//Shanghai"),
+                       ("timezone", "Asia/Shang hai"), ("ntp_server", "-bad-.com"),
+                       ("ntp_server", "a..b"), ("wifi_channel", "15"),
+                       ("wifi_channel", "0"), ("wifi_channel", "abc"),
+                       ("wifi_txpower", "31"), ("wifi_txpower", "-1"),
+                       ("wifi_encryption", "none"), ("wifi_encryption", "wep"),
+                       ("wifi_key", "short"), ("wifi_key", "bad\tkey123"),
+                       ("lease_name", "printer")] {
+            assert!(whitelist_changes(k, v).is_err(), "{k}={v:?}");
+        }
+        assert!(validate_wifi_key(&"x".repeat(64)).is_err());
+    }
+    #[test]
+    fn stage6_lease_group() {
+        let c = parse_apply_body(
+            "lease_name=my-printer&lease_mac=AA:BB:CC:DD:EE:FF&lease_ip=192.168.1.50").unwrap();
+        assert_eq!(c, vec![
+            "dhcp.host_my_printer=host".to_string(),
+            "dhcp.host_my_printer.name=my-printer".to_string(),
+            "dhcp.host_my_printer.mac=aa:bb:cc:dd:ee:ff".to_string(),
+            "dhcp.host_my_printer.ip=192.168.1.50".to_string(),
+        ]);
+        assert!(parse_apply_body("lease_name=x&lease_ip=192.168.1.50").is_err());
+        assert!(parse_apply_body(
+            "lease_name=x&lease_mac=01:00:5e:00:00:01&lease_ip=192.168.1.50").is_err());
+        assert!(parse_apply_body(
+            "lease_name=x&lease_mac=aa:bb:cc:dd:ee:ff&lease_ip=0.0.0.0").is_err());
+        // Mixed with a simple key keeps input order.
+        let c = parse_apply_body("timezone=UTC&lease_name=a&lease_mac=aa:bb:cc:dd:ee:01&lease_ip=10.0.0.9").unwrap();
+        assert_eq!(c[0], "system.@system[0].zonename=UTC");
+        assert_eq!(c.len(), 5);
+    }
+    #[test]
+    fn stage6_panel_fields_and_key_write_only() {
+        for f in ["timezone","ntp_server","wifi_channel","wifi_txpower",
+                  "wifi_encryption","wifi_key","lease_name","lease_mac","lease_ip"] {
+            assert!(PANEL_HTML.contains(&format!("f_{f}")), "missing {f}");
+        }
+        assert!(PANEL_HTML.contains("只写不回显"));
+        assert!(PANEL_HTML.contains("type=\"password\""));
     }
 
 }
