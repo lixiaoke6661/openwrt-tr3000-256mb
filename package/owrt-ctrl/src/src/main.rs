@@ -1,4 +1,4 @@
-//! owrt-ctrl stage 8: transactional config engine (stage 1) + status
+//! owrt-ctrl stage 9: transactional config engine (stage 1) + status
 //! panel (stage 2) + controlled writes, beside the official OpenWrt
 //! base (kernel/drivers/procd/netifd/hostapd/fw4/dnsmasq/ubus/
 //! sysupgrade stay untouched). Rust only orchestrates via uci + init.d.
@@ -79,6 +79,17 @@
 //! (+ download, filename whitelist), /api/restore (tar entry
 //! validation, pre-restore snapshot, no pending) and /api/cron
 //! (preset daily-reboot toggle only, no arbitrary crontab).
+//! Stage 9 (0.9.0) removes LuCI/uhttpd from the image (this panel
+//! on :8081 is the only web UI; dropbear SSH stays as fallback)
+//! and adds a Cloudflare WARP switch on native WireGuard:
+//! whitelist field import only (no arbitrary config text, no
+//! third-party scripts/binaries), private key generated on-router
+//! via `wg genkey` or pasted write-only, never echoed; kill
+//! switch DROP lan->wan, DNS forced into the tunnel, IPv6 via
+//! tunnel or blocked, handshake health check with auto-rollback,
+//! default off. Registration itself is not done on-router
+//! (std-only has no TLS client): parameters come from the user's
+//! own WARP client / wgcf on their computer.
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -121,6 +132,8 @@
 //!   OWRT_CTRL_TAR          default tar (stage 8 restore validation)
 //!   OWRT_CTRL_REBOOT_CMD   default reboot (stage 8)
 //!   OWRT_CTRL_REBOOT_DELAY_S default 2 (stage 8)
+//!   OWRT_CTRL_WG_CMD       default wg (stage 9 WARP genkey/handshake)
+//!   OWRT_CTRL_WARP_WAIT_S  handshake health wait, default 30 (stage 9)
 
 use std::env;
 use std::fs;
@@ -450,6 +463,24 @@ fn run_capture_timeout(prog: &str, args: &[&str], timeout: Duration)
         success: status.success(),
         stdout: String::from_utf8_lossy(&out_thr.join().unwrap_or_default()).into_owned(),
         stderr: String::from_utf8_lossy(&err_thr.join().unwrap_or_default()).into_owned(),
+    })
+}
+/// Capture variant feeding `input` on stdin (wg pubkey).
+fn run_capture_stdin(prog: &str, args: &[&str], input: &str)
+    -> Result<Captured, io::Error>
+{
+    let mut child = Command::new(prog).args(args)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+    let out = child.wait_with_output()?;
+    Ok(Captured {
+        success: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
 }
 fn run_shell(cmd: &str) -> Result<(), String> {
@@ -809,12 +840,22 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
     let mut expected_lan_ip: Option<String> = None;
     let wan_changed = changes.iter()
         .any(|c| c.starts_with("network.wan.proto="));
+    let warp_enabling = changes.iter()
+        .any(|c| c == "network.warp.disabled=0");
     let mut do_apply = || -> Result<(), String> {
         for ch in changes {
             // Stage 6 list ops (internal, whitelist-generated only):
             // "!del cfg.sec.key" (tolerate missing) and
             // "!addlist cfg.sec.key=value" for UCI list options
             // such as system.ntp.server. Plain changes stay set.
+            if let Some(target) = ch.strip_prefix("!delsec? ") {
+                // Tolerant section delete (stage 9 WARP disable):
+                // section may legitimately be absent.
+                let _ = run_cmd(&s.uci, &["delete", target]);
+                let cfg = target.split('.').next().unwrap_or("").to_string();
+                if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
+                continue;
+            }
             if let Some(target) = ch.strip_prefix("!delsec ") {
                 // Stage 8: delete a whole named section (fwd_delete).
                 // Whitelist-generated only; missing section is an
@@ -877,6 +918,11 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
         let (wan_ok, wan_why) = wan_address_check(s);
         why = format!("{why}; {wan_why}");
         ok = wan_ok;
+    }
+    if ok && warp_enabling {
+        let (warp_ok, warp_why) = warp_handshake_check();
+        why = format!("{why}; {warp_why}");
+        ok = warp_ok;
     }
     if !ok {
         let _ = rollback_locked(s);
@@ -1046,7 +1092,7 @@ fn status_json(s: &Settings) -> String {
             uptime_now().map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(0)),
         None => "null".to_string(),
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
         ok, esc(&why), pending, upgrade_json(s))
 }
 
@@ -1147,7 +1193,7 @@ fn system_json(s: &Settings) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"service\":\"owrt-ctrl\",\"stage\":8,\"uptime_seconds\":{},\
+        "{{\"service\":\"owrt-ctrl\",\"stage\":9,\"uptime_seconds\":{},\
          \"loadavg\":{load_json},\
          \"memory\":{{\"total_kb\":{},\"free_kb\":{},\"available_kb\":{}}},\
          \"disk\":{disk_json},\"interfaces\":[{ifaces_json}],\
@@ -1364,10 +1410,10 @@ fn net_json(s: &Settings) -> String {
     let ifaces = secs.as_ref().map(|all| all.iter()
         .filter(|x| x.typ == "interface")
         .map(|x| format!(
-            "{{\"name\":{},\"proto\":{},\"device\":{},\"ipaddr\":{},\"netmask\":{},\"gateway\":{},\"dns\":{},\"disabled\":{}}}",
+            "{{\"name\":{},\"proto\":{},\"device\":{},\"ipaddr\":{},\"netmask\":{},\"gateway\":{},\"dns\":{},\"disabled\":{},\"private_key_present\":{}}}",
             jstr(x.name.as_deref()), jstr(x.get("proto")), jstr(x.get("device")),
             jstr(x.get("ipaddr")), jstr(x.get("netmask")), jstr(x.get("gateway")),
-            jlist(x.list("dns")), jbool_opt(x.get("disabled"))))
+            jlist(x.list("dns")), jbool_opt(x.get("disabled")), x.has_secret()))
         .collect::<Vec<_>>().join(",")).unwrap_or_default();
     let gateway = proc_text("net/route").and_then(|t| parse_default_gateway(&t));
     let counters = proc_text("net/dev").map(|t| parse_net_dev(&t)).unwrap_or_default();
@@ -1375,7 +1421,7 @@ fn net_json(s: &Settings) -> String {
         .map(|(n, rx, tx)| format!(
             "{{\"name\":\"{}\",\"rx_bytes\":{rx},\"tx_bytes\":{tx}}}", esc(n)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
         secs.is_some(), jstr(gateway.as_deref()))
 }
 
@@ -1430,7 +1476,7 @@ fn wifi_json(s: &Settings) -> String {
         esc(&st.mac), esc(iface), jnum(st.signal_dbm), jnum(st.rx_mbit),
         jnum(st.tx_mbit), jnum(st.connected_seconds)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
         secs.is_some(), stations_available)
 }
 
@@ -1460,7 +1506,7 @@ fn dhcp_json(s: &Settings) -> String {
         "{{\"expiry\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"hostname\":\"{}\"}}",
         l.expiry, esc(&l.mac), esc(&l.ip), esc(&l.hostname)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
         secs.is_some(), leases_text.is_some())
 }
 
@@ -1476,7 +1522,7 @@ fn firewall_json(s: &Settings) -> String {
                 })
             .collect::<Vec<_>>().join(",")).unwrap_or_default()
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
         secs.is_some(),
         pick("defaults", &["input", "output", "forward", "syn_flood"]),
         // Stage 7 fix: zones also emit their network list.
@@ -1516,7 +1562,7 @@ fn logs_json_query(query: &str) -> String {
     }
     let lines_json = lines.iter()
         .map(|l| format!("\"{}\"", esc(l))).collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":{},\"limit\":{},\"lines\":[{lines_json}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"limit\":{},\"lines\":[{lines_json}]}}",
         text.is_some(), limit)
 }
 fn logs_json() -> String { logs_json_query("") }
@@ -1567,7 +1613,9 @@ const APPLY_ALLOWED: &str = "hostname, lan_ip, lan_netmask, ssid, timezone, \
     lease_name+lease_mac+lease_ip (group), \
     wan_ip+wan_netmask+wan_gateway[+wan_dns] (static group), \
     wan_username+wan_password (pppoe group), \
-    fwd_name+fwd_src_dport+fwd_dest_ip+fwd_dest_port+fwd_proto (group), fwd_delete";
+    fwd_name+fwd_src_dport+fwd_dest_ip+fwd_dest_port+fwd_proto (group), fwd_delete, \
+    warp_enabled=0|1, warp_peer_pubkey+warp_endpoint+warp_address4 \
+    [+warp_address6+warp_reserved+warp_mtu+warp_dns+warp_private_key] (warp group)";
 
 fn validate_zonename(v: &str) -> Result<(), String> {
     if v.is_empty() || v.len() > 64 {
@@ -1843,7 +1891,7 @@ fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
             // are refused here, before any transaction/snapshot.
             let posix = posix_timezone(value).ok_or_else(|| format!(
                 "timezone {value:?} not in supported list; \
-                 use a common zonename like Asia/Shanghai or set it in LuCI"))?;
+                 use a common zonename like Asia/Shanghai (supported list only)"))?;
             vec![format!("system.@system[0].zonename={value}"),
                  format!("system.@system[0].timezone={posix}")] }
         "ntp_server" => { validate_dns_name(value)?;
@@ -1908,6 +1956,10 @@ fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
             "wan_ip, wan_netmask and wan_gateway must be given together              (wan_dns optional)".into()),
         "wan_username" | "wan_password" => return Err(
             "wan_username and wan_password must be given together".into()),
+        "warp_enabled" | "warp_peer_pubkey" | "warp_endpoint"
+        | "warp_address4" | "warp_address6" | "warp_reserved"
+        | "warp_mtu" | "warp_dns" | "warp_private_key" => return Err(
+            "warp fields are handled as a group in parse_apply_body".into()),
         "fwd_name" | "fwd_src_dport" | "fwd_dest_ip" | "fwd_dest_port"
         | "fwd_proto" => return Err(
             "fwd_name, fwd_src_dport, fwd_dest_ip, fwd_dest_port and              fwd_proto must be given together".into()),
@@ -1921,6 +1973,331 @@ fn whitelist_change(key: &str, value: &str) -> Result<String, String> {
     let mut v = whitelist_changes(key, value)?;
     if v.len() == 1 { Ok(v.remove(0)) }
     else { Err(format!("key {key:?} expands to multiple changes")) }
+}
+
+// ---------- stage 9: Cloudflare WARP on native WireGuard ----------
+// Whitelist field import only: no arbitrary config text, no
+// third-party scripts/binaries, registration not done on-router.
+// Private key: generated on-router (wg genkey, /api/warp/genkey)
+// or pasted write-only; stored in UCI network.warp.private_key,
+// never emitted (net_json/warp_json show private_key_present).
+fn b64_decode_32(v: &str, what: &str) -> Result<(), String> {
+    if v.len() != 44 || !v.ends_with('=') {
+        return Err(format!("{what} must be a 44-char base64 WireGuard key"));
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let b = v.as_bytes();
+    let mut out = 0usize;
+    let mut i = 0;
+    while i < 44 {
+        let chunk = &b[i..i + 4];
+        let pad = chunk.iter().filter(|c| **c == b'=').count();
+        if pad > 0 && i != 40 { return Err(format!("{what} is not valid base64")); }
+        let mut n: u32 = 0;
+        for c in chunk {
+            n = (n << 6) | if *c == b'=' { 0 } else {
+                val(*c).ok_or_else(|| format!("{what} is not valid base64"))?
+            };
+        }
+        out += 3 - pad;
+        i += 4;
+    }
+    if out != 32 { return Err(format!("{what} must decode to 32 bytes")); }
+    Ok(())
+}
+fn validate_warp_endpoint(v: &str) -> Result<(String, u16), String> {
+    let (host, port) = v.rsplit_once(':')
+        .ok_or_else(|| "warp_endpoint must be host:port".to_string())?;
+    let port = validate_port(port, "warp_endpoint port")?;
+    if host.parse::<std::net::Ipv4Addr>().is_err() {
+        validate_dns_name(host)
+            .map_err(|_| format!("warp_endpoint host {host:?} invalid"))?;
+    }
+    Ok((host.to_string(), port))
+}
+fn validate_warp_address4(v: &str) -> Result<(), String> {
+    let ip_str = v.strip_suffix("/32")
+        .ok_or_else(|| "warp_address4 must be an IPv4 /32".to_string())?;
+    let ip = validate_ipv4(ip_str, "warp_address4")?;
+    if !ip.is_private() && !ip.is_loopback() {
+        // WARP assigns CGNAT/private tunnel addresses; a public
+        // address here is a paste error, refuse it.
+        let o = ip.octets();
+        if !(o[0] == 100 && (64..=127).contains(&o[1])) {
+            return Err("warp_address4 must be a private/CGNAT tunnel address".into());
+        }
+    }
+    Ok(())
+}
+fn validate_warp_address6(v: &str) -> Result<(), String> {
+    let ip_str = v.strip_suffix("/128")
+        .ok_or_else(|| "warp_address6 must be an IPv6 /128".to_string())?;
+    ip_str.parse::<std::net::Ipv6Addr>()
+        .map_err(|_| format!("warp_address6 {v:?} is not a valid IPv6 /128"))?;
+    Ok(())
+}
+fn validate_warp_reserved(v: &str) -> Result<Vec<String>, String> {
+    let parts: Vec<&str> = v.split(',').collect();
+    if parts.len() != 3 {
+        return Err("warp_reserved must be three comma bytes like 1,2,3".into());
+    }
+    let mut out = Vec::new();
+    for p in parts {
+        let n: u32 = p.trim().parse()
+            .map_err(|_| format!("warp_reserved byte {p:?} invalid"))?;
+        if n > 255 { return Err("warp_reserved bytes must be 0-255".into()); }
+        out.push(n.to_string());
+    }
+    Ok(out)
+}
+struct WarpParams<'a> {
+    peer_pubkey: &'a str,
+    endpoint: &'a str,
+    address4: &'a str,
+    address6: Option<&'a str>,
+    reserved: Option<&'a str>,
+    mtu: Option<&'a str>,
+    dns: Option<&'a str>,
+    private_key: Option<&'a str>,
+}
+/// Enable changes: network.warp + named peer section, firewall
+/// zone/forwarding/kill-switch (+IPv6 block when no v6 tunnel
+/// address), DNS forced into the tunnel. All one transaction;
+/// snapshot rollback restores network/firewall/dhcp together.
+fn warp_enable_changes(p: &WarpParams) -> Result<Vec<String>, String> {
+    b64_decode_32(p.peer_pubkey, "warp_peer_pubkey")?;
+    let (host, port) = validate_warp_endpoint(p.endpoint)?;
+    validate_warp_address4(p.address4)?;
+    if let Some(a6) = p.address6 { validate_warp_address6(a6)?; }
+    let reserved = match p.reserved {
+        Some(r) => validate_warp_reserved(r)?,
+        None => Vec::new(),
+    };
+    let mtu: u32 = match p.mtu {
+        Some(m) => {
+            let n: u32 = m.parse()
+                .map_err(|_| format!("warp_mtu {m:?} invalid"))?;
+            if !(1280..=1420).contains(&n) {
+                return Err("warp_mtu must be 1280-1420".into());
+            }
+            n
+        }
+        None => 1280,
+    };
+    let dns = p.dns.unwrap_or("1.1.1.1");
+    validate_ipv4(dns, "warp_dns")?;
+    if let Some(k) = p.private_key { b64_decode_32(k, "warp_private_key")?; }
+    let mut c = vec![
+        "network.warp=interface".into(),
+        "network.warp.proto=wireguard".into(),
+    ];
+    if let Some(k) = p.private_key {
+        c.push(format!("network.warp.private_key={k}"));
+    }
+    c.push("!del network.warp.addresses".into());
+    c.push(format!("!addlist network.warp.addresses={}", p.address4));
+    if let Some(a6) = p.address6 {
+        c.push(format!("!addlist network.warp.addresses={a6}"));
+    }
+    c.push(format!("network.warp.mtu={mtu}"));
+    c.push("network.warp.disabled=0".into());
+    c.push("network.warp_peer=wireguard_warp".into());
+    c.push(format!("network.warp_peer.public_key={}", p.peer_pubkey));
+    c.push(format!("network.warp_peer.endpoint_host={host}"));
+    c.push(format!("network.warp_peer.endpoint_port={port}"));
+    c.push("!del network.warp_peer.allowed_ips".into());
+    c.push("!addlist network.warp_peer.allowed_ips=0.0.0.0/0".into());
+    c.push("!addlist network.warp_peer.allowed_ips=::/0".into());
+    c.push("network.warp_peer.persistent_keepalive=25".into());
+    c.push("network.warp_peer.route_allowed_ips=1".into());
+    c.push("!del network.warp_peer.reserved".into());
+    for r in &reserved {
+        c.push(format!("!addlist network.warp_peer.reserved={r}"));
+    }
+    c.push("firewall.warp_zone=zone".into());
+    c.push("firewall.warp_zone.name=warp".into());
+    c.push("!del firewall.warp_zone.network".into());
+    c.push("!addlist firewall.warp_zone.network=warp".into());
+    c.push("firewall.warp_zone.input=REJECT".into());
+    c.push("firewall.warp_zone.output=ACCEPT".into());
+    c.push("firewall.warp_zone.forward=REJECT".into());
+    c.push("firewall.warp_zone.masq=1".into());
+    c.push("firewall.warp_zone.mtu_fix=1".into());
+    c.push("firewall.warp_fwd=forwarding".into());
+    c.push("firewall.warp_fwd.src=lan".into());
+    c.push("firewall.warp_fwd.dest=warp".into());
+    // Kill switch: DROP lan->wan forwarding while WARP is on.
+    // Original lan->wan forwarding section is left untouched;
+    // disabling WARP deletes this rule and restores direct path.
+    // Rule order vs forwarding needs real-device fw4 verification.
+    c.push("firewall.warp_killswitch=rule".into());
+    c.push("firewall.warp_killswitch.name=warp_killswitch".into());
+    c.push("firewall.warp_killswitch.src=lan".into());
+    c.push("firewall.warp_killswitch.dest=wan".into());
+    c.push("firewall.warp_killswitch.proto=all".into());
+    c.push("firewall.warp_killswitch.target=DROP".into());
+    c.push("firewall.warp_killswitch.enabled=1".into());
+    if p.address6.is_none() {
+        c.push("firewall.warp_v6block=rule".into());
+        c.push("firewall.warp_v6block.name=warp_v6block".into());
+        c.push("firewall.warp_v6block.src=lan".into());
+        c.push("firewall.warp_v6block.dest=wan".into());
+        c.push("firewall.warp_v6block.family=ipv6".into());
+        c.push("firewall.warp_v6block.proto=all".into());
+        c.push("firewall.warp_v6block.target=DROP".into());
+        c.push("firewall.warp_v6block.enabled=1".into());
+    } else {
+        c.push("!delsec? firewall.warp_v6block".into());
+    }
+    // DNS into the tunnel: DHCP option 6 + dnsmasq upstream.
+    // NOTE: replaces dhcp.lan.dhcp_option list; disable clears
+    // these (snapshot rollback restores the exact prior state).
+    c.push("!del dhcp.lan.dhcp_option".into());
+    c.push(format!("!addlist dhcp.lan.dhcp_option=6,{dns}"));
+    c.push("dhcp.@dnsmasq[0].noresolv=1".into());
+    c.push("!del dhcp.@dnsmasq[0].server".into());
+    c.push(format!("!addlist dhcp.@dnsmasq[0].server={dns}"));
+    Ok(c)
+}
+/// Disable changes: interface off, forwarding/kill-switch/v6
+/// block removed, DNS forcing cleared. Zone/peer/config kept so
+/// re-enable is one switch; snapshot rollback covers mistakes.
+fn warp_disable_changes() -> Vec<String> {
+    vec![
+        "network.warp.disabled=1".into(),
+        "!delsec? firewall.warp_fwd".into(),
+        "!delsec? firewall.warp_killswitch".into(),
+        "!delsec? firewall.warp_v6block".into(),
+        "!del dhcp.lan.dhcp_option".into(),
+        "!del dhcp.@dnsmasq[0].noresolv".into(),
+        "!del dhcp.@dnsmasq[0].server".into(),
+    ]
+}
+/// Handshake necessary condition after enabling WARP: poll
+/// `wg show warp latest-handshakes` for a nonzero timestamp
+/// within OWRT_CTRL_WARP_WAIT_S (default 30). wg missing degrades
+/// to a noted soft pass; no handshake = failure = rollback.
+fn warp_handshake_check() -> (bool, String) {
+    let wait_s: u64 = env::var("OWRT_CTRL_WARP_WAIT_S").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(30);
+    let wg = env::var("OWRT_CTRL_WG_CMD").unwrap_or_else(|_| "wg".into());
+    let start = std::time::Instant::now();
+    loop {
+        match run_capture_timeout(&wg, &["show", "warp", "latest-handshakes"],
+                                  cmd_timeout()) {
+            Ok(cap) if cap.success => {
+                let hs = cap.stdout.split_whitespace()
+                    .filter_map(|x| x.parse::<u64>().ok())
+                    .max().unwrap_or(0);
+                if hs > 0 {
+                    return (true, format!("warp handshake ok ({hs})"));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return (true, format!(
+                    "warp handshake check degraded ({wg} not installed): unverified"));
+            }
+            Err(_) => {}
+        }
+        if start.elapsed() >= Duration::from_secs(wait_s) {
+            return (false, format!(
+                "warp no handshake after {wait_s}s (check endpoint/keys)"));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+fn warp_json(s: &Settings) -> String {
+    let secs = uci_file(s, "network").unwrap_or_default();
+    let warp = secs.iter()
+        .find(|x| x.typ == "interface" && x.name.as_deref() == Some("warp"));
+    let peer = secs.iter()
+        .find(|x| x.typ == "wireguard_warp" && x.name.as_deref() == Some("warp_peer"));
+    let configured = warp.is_some() && peer.is_some();
+    let enabled = warp.map(|w| w.get("disabled") != Some("1")).unwrap_or(false);
+    let endpoint = peer.and_then(|p| match (p.get("endpoint_host"),
+                                            p.get("endpoint_port")) {
+        (Some(h), Some(port)) => Some(format!("{h}:{port}")),
+        _ => None,
+    });
+    let addresses = warp.map(|w| w.list("addresses")).unwrap_or_default();
+    let handshake = {
+        let wg = env::var("OWRT_CTRL_WG_CMD").unwrap_or_else(|_| "wg".into());
+        run_capture_timeout(&wg, &["show", "warp", "latest-handshakes"],
+                            cmd_timeout())
+            .ok().filter(|c| c.success)
+            .and_then(|c| c.stdout.split_whitespace()
+                .filter_map(|x| x.parse::<u64>().ok()).max())
+            .filter(|h| *h > 0)
+    };
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"configured\":{},\"enabled\":{},\
+             \"private_key_present\":{},\"peer_public_key\":{},\"endpoint\":{},\
+             \"addresses\":{},\"handshake\":{}}}",
+        configured, enabled && configured,
+        warp.map(|w| w.has_secret()).unwrap_or(false),
+        jstr(peer.and_then(|p| p.get("public_key"))),
+        jstr(endpoint.as_deref()), jlist(addresses),
+        handshake.map(|h| h.to_string()).unwrap_or_else(|| "null".into()))
+}
+/// POST /api/warp/genkey: generate the private key on-router via
+/// `wg genkey`, store it in UCI through the transaction, return
+/// ONLY the public key. Overwriting an existing key needs
+/// confirm=yes (old config is in the transaction snapshot).
+fn warp_genkey(s: &Settings, body: &str) -> Result<String, String> {
+    let fields = parse_form(body)?;
+    for (k, _) in &fields {
+        if k != "confirm" {
+            return Err(format!("unknown key {k:?}; allowed: confirm"));
+        }
+    }
+    let confirm = form_get(&fields, "confirm") == Some("yes");
+    let existing = uci_file(s, "network")
+        .and_then(|secs| secs.iter()
+            .find(|x| x.typ == "interface" && x.name.as_deref() == Some("warp"))
+            .and_then(|w| w.get("private_key").map(|v| !v.is_empty())))
+        .unwrap_or(false);
+    if existing && !confirm {
+        return Err("warp private key already exists; confirm=yes to overwrite \
+                    (old config stays in the snapshot)".into());
+    }
+    let wg = env::var("OWRT_CTRL_WG_CMD").unwrap_or_else(|_| "wg".into());
+    let cap = run_capture_timeout(&wg, &["genkey"], cmd_timeout())
+        .map_err(|e| format!("run {wg} genkey: {e}"))?;
+    if !cap.success {
+        return Err(format!("{wg} genkey failed: {}", cap.stderr.trim()));
+    }
+    let private_key = cap.stdout.trim().to_string();
+    b64_decode_32(&private_key, "generated warp private key")?;
+    let pub_cap = run_capture_stdin(&wg, &["pubkey"], &private_key)
+        .map_err(|e| format!("run {wg} pubkey: {e}"))?;
+    if !pub_cap.success {
+        return Err(format!("{wg} pubkey failed: {}", pub_cap.stderr.trim()));
+    }
+    let public_key = pub_cap.stdout.trim().to_string();
+    b64_decode_32(&public_key, "generated warp public key")?;
+    let changes = vec![
+        "network.warp=interface".into(),
+        "network.warp.proto=wireguard".into(),
+        format!("network.warp.private_key={private_key}"),
+        "network.warp.disabled=1".into(),
+    ];
+    let p = apply(s, &changes)?;
+    spawn_watchdog(&p.token);
+    let left = uptime_now()
+        .map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(s.timeout_s);
+    Ok(format!("{{\"public_key\":\"{}\",\"confirm_within_seconds\":{},\
+                \"note\":\"private key stored on router only, never shown; \
+                confirm to keep\"}}",
+        esc(&public_key), left))
 }
 /// Static lease group -> named section dhcp.host_<name> (update in
 /// place if it already exists; rollback restores the whole file).
@@ -1969,6 +2346,13 @@ struct ApplyCtx {
     redirects: Vec<UciSection>,
     firewall_available: bool,
     wifi_key_present: bool,
+    warp_configured: bool,
+    warp_private_key_present: bool,
+    /// Existing WARP params (pubkey, endpoint, addr4, addr6,
+    /// reserved, mtu) so warp_enabled=1 alone re-enables fully
+    /// (kill switch/DNS re-applied, not just disabled=0).
+    warp_existing: Option<(String, String, String,
+                           Option<String>, Option<String>, Option<String>)>,
 }
 fn apply_ctx(s: &Settings) -> ApplyCtx {
     let mut ctx = ApplyCtx::default();
@@ -1984,6 +2368,34 @@ fn apply_ctx(s: &Settings) -> ApplyCtx {
             .find(|x| x.typ == "interface" && x.name.as_deref() == Some("lan")) {
             ctx.lan_ip = lan.get("ipaddr").and_then(|v| v.parse().ok());
             ctx.lan_mask = lan.get("netmask").and_then(|v| v.parse().ok());
+        }
+        let warp = secs.iter()
+            .find(|x| x.typ == "interface" && x.name.as_deref() == Some("warp"));
+        let peer = secs.iter()
+            .find(|x| x.typ == "wireguard_warp"
+                  && x.name.as_deref() == Some("warp_peer"));
+        ctx.warp_private_key_present = warp
+            .and_then(|w| w.get("private_key"))
+            .map(|v| !v.is_empty()).unwrap_or(false);
+        ctx.warp_configured = warp.is_some() && peer.is_some()
+            && ctx.warp_private_key_present;
+        if let (Some(w), Some(pr)) = (warp, peer) {
+            let addrs = w.list("addresses");
+            let addr4 = addrs.iter().find(|a| a.contains('.'))
+                .map(|a| a.to_string());
+            let addr6 = addrs.iter().find(|a| a.contains(':'))
+                .map(|a| a.to_string());
+            if let (Some(pubkey), Some(host), Some(port), Some(a4)) = (
+                pr.get("public_key"), pr.get("endpoint_host"),
+                pr.get("endpoint_port"), addr4) {
+                let reserved = pr.list("reserved");
+                ctx.warp_existing = Some((
+                    pubkey.to_string(), format!("{host}:{port}"), a4,
+                    addr6,
+                    if reserved.is_empty() { None }
+                    else { Some(reserved.join(",")) },
+                    w.get("mtu").map(|v| v.to_string())));
+            }
         }
     }
     if let Some(secs) = uci_file(s, "firewall") {
@@ -2051,6 +2463,34 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
                              "fwd_dest_port", "fwd_proto"]);
     if fwd_given != 0 && fwd_given != 5 {
         return Err("fwd_name, fwd_src_dport, fwd_dest_ip, fwd_dest_port                     and fwd_proto must be given together".into());
+    }
+    // Stage 9 WARP group: params all-or-nothing (required trio),
+    // toggle alone only with existing config, no config text.
+    let warp_params = group(&["warp_peer_pubkey", "warp_endpoint",
+                              "warp_address4"]);
+    let warp_any = group(&["warp_peer_pubkey", "warp_endpoint",
+        "warp_address4", "warp_address6", "warp_reserved", "warp_mtu",
+        "warp_dns", "warp_private_key"]);
+    if warp_any > 0 && warp_params != 3 {
+        return Err("warp_peer_pubkey, warp_endpoint and warp_address4                     must be given together".into());
+    }
+    if let Some(en) = get("warp_enabled") {
+        if en != "0" && en != "1" {
+            return Err("warp_enabled must be 0 or 1".into());
+        }
+        if en == "1" && warp_params != 3 && !ctx.warp_configured {
+            return Err("warp not configured yet: give warp_peer_pubkey,                         warp_endpoint and warp_address4 (and generate or                         paste the private key first)".into());
+        }
+        if en == "1" && warp_params == 3
+            && get("warp_private_key").is_none()
+            && !ctx.warp_private_key_present {
+            return Err("warp private key missing: use genkey on the panel                         or give warp_private_key".into());
+        }
+        if en == "0" && !ctx.warp_configured && warp_params != 3 {
+            return Err("warp is not configured; nothing to disable".into());
+        }
+    } else if warp_any > 0 {
+        return Err("warp parameters need warp_enabled=1 (enable) or                     warp_enabled=0 (save disabled)".into());
     }
     let wan_modes = (get("wan_proto").is_some() as u8)
         + (static_given == 3) as u8 + (pppoe_given == 2) as u8;
@@ -2137,6 +2577,7 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
             else if matches!(key.as_str(), "fwd_name" | "fwd_src_dport"
                              | "fwd_dest_ip" | "fwd_dest_port" | "fwd_proto") {
                 Some("fwd") }
+            else if key.starts_with("warp_") { Some("warp") }
             else { None };
         if key == "fwd_delete" {
             changes.push(format!("!delsec firewall.fwd_{}",
@@ -2155,6 +2596,46 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
                         get("wan_dns"))?,
                     "pppoe" => wan_pppoe_changes(get("wan_username").unwrap(),
                         get("wan_password").unwrap())?,
+                    "warp" => {
+                        if get("warp_enabled") == Some("0")
+                            && warp_params != 3 {
+                            warp_disable_changes()
+                        } else if warp_params != 3 {
+                            // Toggle on with existing config.
+                            let (pubkey, endpoint, addr4, addr6,
+                                 reserved, mtu) = ctx.warp_existing
+                                .clone().ok_or(
+                                    "warp existing parameters unreadable;                                      give the full parameter group")?;
+                            warp_enable_changes(&WarpParams {
+                                peer_pubkey: &pubkey,
+                                endpoint: &endpoint,
+                                address4: &addr4,
+                                address6: addr6.as_deref(),
+                                reserved: reserved.as_deref(),
+                                mtu: mtu.as_deref(),
+                                dns: get("warp_dns"),
+                                private_key: None,
+                            })?
+                        } else {
+                            let mut c = warp_enable_changes(&WarpParams {
+                                peer_pubkey: get("warp_peer_pubkey").unwrap(),
+                                endpoint: get("warp_endpoint").unwrap(),
+                                address4: get("warp_address4").unwrap(),
+                                address6: get("warp_address6"),
+                                reserved: get("warp_reserved"),
+                                mtu: get("warp_mtu"),
+                                dns: get("warp_dns"),
+                                private_key: get("warp_private_key"),
+                            })?;
+                            if get("warp_enabled") == Some("0") {
+                                // Save parameters but stay off: same
+                                // config, then disable in one txn.
+                                c.retain(|x| x != "network.warp.disabled=0");
+                                c.extend(warp_disable_changes());
+                            }
+                            c
+                        }
+                    }
                     _ => fwd_changes(get("fwd_name").unwrap(),
                         get("fwd_src_dport").unwrap(), get("fwd_dest_ip").unwrap(),
                         get("fwd_dest_port").unwrap(), get("fwd_proto").unwrap())?,
@@ -2529,7 +3010,7 @@ impl Sha256 {
 }
 
 // ---------- stage 8: system surface ----------
-// Beside LuCI's system pages. Read-only endpoints are token-gated
+// System surface (LuCI removed in stage 9). Read-only endpoints are token-gated
 // like stage 5; writes are POST + write_gate. Config writes still
 // go through the transaction (apply); service/reboot/backup/
 // restore/cron are non-UCI actions with their own guards (white-
@@ -2538,7 +3019,7 @@ impl Sha256 {
 // management in this stage.
 const SERVICE_WHITELIST: &[&str] = &[
     "network", "firewall", "dnsmasq", "sysntpd", "dropbear",
-    "owrt-ctrl", "uhttpd",
+    "owrt-ctrl", "cron",
 ];
 fn init_dir() -> PathBuf {
     PathBuf::from(env::var("OWRT_CTRL_INIT_DIR")
@@ -2567,7 +3048,7 @@ fn services_json(_s: &Settings) -> String {
         "{{\"name\":\"{name}\",\"running\":{},\"enabled\":{}}}",
         service_alive(service_proc_name(name)), service_enabled(name)))
         .collect();
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"services\":[{}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"services\":[{}]}}",
             items.join(","))
 }
 fn crontab_path() -> PathBuf {
@@ -2615,11 +3096,11 @@ fn cron_json() -> String {
                                 p[0].parse::<u32>().unwrap_or(0))
                     } else { String::new() }
                 }).filter(|v| !v.is_empty());
-            format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":true,\
+            format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":true,\
                      \"daily_reboot\":{},\"entries\":[{}]}}",
                     jstr(daily.as_deref()), rows.join(","))
         }
-        Err(_) => "{\"service\":\"owrt-ctrl\",\"stage\":8,\"available\":false,\
+        Err(_) => "{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":false,\
                     \"daily_reboot\":null,\"entries\":[]}".into(),
     }
 }
@@ -2655,7 +3136,7 @@ fn backup_list_json(s: &Settings) -> String {
     let rows: Vec<String> = list_backups(s).iter().map(|(n, size, mtime)|
         format!("{{\"name\":\"{}\",\"size\":{size},\"mtime\":{mtime}}}", esc(n)))
         .collect();
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":8,\"backups\":[{}]}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"backups\":[{}]}}",
             rows.join(","))
 }
 fn prune_backup_dir(s: &Settings, keep: usize, protect: Option<&str>) {
@@ -2901,7 +3382,7 @@ fn cron_set(s: &Settings, body: &str) -> Result<String, String> {
                jstr(new_line.as_ref().map(|_| value))))
 }
 
-// Embedded panel (stage 8 UI): structured cards/tables rendered
+// Embedded panel (stage 9 UI): structured cards/tables rendered
 // with textContent/createElement only (no HTML string injection),
 // light/dark via prefers-color-scheme, responsive grid. The form
 // only POSTs whitelisted fields to /api/apply; secrets are
@@ -2910,7 +3391,7 @@ fn cron_set(s: &Settings, body: &str) -> Result<String, String> {
 const PANEL_HTML: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>owrt-ctrl 状态面板（阶段8）</title>
+<title>owrt-ctrl 状态面板（阶段9）</title>
 <style>
 :root{--bg:#f4f6f8;--card:#fff;--text:#1a1d21;--muted:#6b7280;--border:#e2e6ea;
 --accent:#16794c;--accent-text:#fff;--danger:#b3261e;--warn:#9a6a00;--ok:#16794c;
@@ -2960,7 +3441,7 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 </style></head>
 <body><div class="wrap">
 <header><span class="dot" id="health_dot"></span>
-<h1>owrt-ctrl 状态面板</h1><span class="sub">阶段8 · 系统面 + 网络写 + 只读全覆盖 + 升级守卫（LuCI 保留）</span></header>
+<h1>owrt-ctrl 状态面板</h1><span class="sub">阶段9 · 唯一管理面板+ WARP 开关 + 系统面 + 网络写</span></header>
 <div id="pending_box" style="display:none">
 <p class="warn" id="pending_text" style="margin:0"></p>
 <button id="btn_confirm">确认保留</button>
@@ -3062,6 +3543,30 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 <input id="f_token" type="password" placeholder="粘贴令牌">
 <button id="btn_apply">应用（60 秒内需确认）</button>
 <p id="msg"></p>
+</div>
+<div class="card"><h2>WARP <span class="tag">Cloudflare · 原生 WireGuard · 默认关闭</span></h2>
+<p class="k">参数在你自己的电脑上用官方 WARP 客户端或 wgcf 生成后逐字段填入；路由器不做注册、不装第三方插件。私钥可在路由器本地生成（只显示公钥，私钥永不回显）。启用后流量经 Cloudflare，kill switch 会阻断 LAN 直连外网，DNS 走隧道；握手失败自动回滚。备份文件含私钥，妥善保管。</p>
+<div id="warp_status">加载中…</div>
+<div class="row"><div><label>对端公钥 warp_peer_pubkey（44 字符）</label>
+<input id="f_warp_peer_pubkey" maxlength="44" placeholder="base64 公钥"></div>
+<div><label>端点 warp_endpoint（host:port）</label>
+<input id="f_warp_endpoint" maxlength="80" placeholder="engage.cloudflareclient.com:2408"></div></div>
+<div class="row3"><div><label>隧道 IPv4（/32）</label>
+<input id="f_warp_address4" maxlength="18" placeholder="172.16.0.2/32"></div>
+<div><label>隧道 IPv6（/128，可选）</label>
+<input id="f_warp_address6" maxlength="43" placeholder="2606:4700:110::2/128"></div>
+<div><label>reserved（三字节，可选）</label>
+<input id="f_warp_reserved" maxlength="11" placeholder="1,2,3"></div></div>
+<div class="row3"><div><label>MTU（1280-1420，可选）</label>
+<input id="f_warp_mtu" maxlength="4" placeholder="1280"></div>
+<div><label>DNS（可选，默认 1.1.1.1）</label>
+<input id="f_warp_dns" maxlength="15" placeholder="1.1.1.1"></div>
+<div><label>私钥（可选，只写不回显；留空用本地生成）</label>
+<input id="f_warp_private_key" type="password" maxlength="44" autocomplete="new-password"></div></div>
+<button id="btn_warp_genkey" type="button">本地生成私钥（只显示公钥）</button>
+<button id="btn_warp_on" type="button">启用 WARP</button>
+<button id="btn_warp_off" type="button" class="danger">关闭 WARP</button>
+<p id="warp_msg"></p>
 </div>
 <div class="card"><h2>系统 <span class="tag">服务 / 备份 / 重启 / 定时</span></h2>
 <p class="k">服务启停不走配置事务、没有自动恢复：误停 dnsmasq/firewall 会影响网络，靠手动启动或重启恢复。备份文件含 WiFi/PPPoE 密码，下载后妥善保管。恢复是全量替换配置，恢复前会自动快照当前配置。</p>
@@ -3260,6 +3765,53 @@ function svcBtn(name,action,label,danger){
  };
  return b;
 }
+
+async function tickWarp(){
+ try{
+  const r=await fetch("/api/warp",{headers:writeHeaders()});
+  const d=await r.json().catch(()=>({}));
+  const box=$("warp_status");box.replaceChildren();
+  if(!r.ok){box.append(el("span","bad","WARP 状态读取失败 HTTP "+r.status));return;}
+  box.append(kvTable([
+   ["状态",d.configured?(d.enabled?"已启用":"已配置（关闭）"):"未配置"],
+   ["私钥",d.private_key_present?"已存路由器（不回显）":"未设置"],
+   ["对端公钥",d.peer_public_key],
+   ["端点",d.endpoint],
+   ["隧道地址",(d.addresses||[]).join(", ")],
+   ["最近握手",d.handshake?new Date(d.handshake*1000).toLocaleString():"无"],
+  ]));
+ }catch(e){$("warp_status").replaceChildren(el("span","bad","读取失败："+e));}
+}
+tickWarp();setInterval(tickWarp,15000);
+$("btn_warp_genkey").onclick=async()=>{
+ if(!confirm("在路由器本地生成 WARP 私钥？已有私钥会被覆盖（旧配置在快照里，60 秒内不确认自动回滚）。私钥只存路由器、永不显示，只回公钥。"))return;
+ try{
+  const d=await post("/api/warp/genkey","confirm=yes");
+  setMsg("warp_msg","warn","公钥："+d.public_key+"（把这个公钥填到你的注册工具里；"+d.confirm_within_seconds+" 秒内点确认保留）");
+  tick();tickWarp();
+ }catch(e){setMsg("warp_msg","bad","生成失败："+e.message);}
+};
+$("btn_warp_on").onclick=async()=>{
+ const p=new URLSearchParams();p.set("warp_enabled","1");
+ for(const k of ["warp_peer_pubkey","warp_endpoint","warp_address4","warp_address6","warp_reserved","warp_mtu","warp_dns","warp_private_key"]){
+  const v=$("f_"+k).value.trim();if(v)p.set(k,v);
+ }
+ if(!confirm("启用 WARP？流量将经 Cloudflare 出口，kill switch 阻断 LAN 直连外网，DNS 走隧道。握手失败会自动回滚；应用后 60 秒内需确认保留。"))return;
+ try{
+  const d=await post("/api/apply",p.toString());
+  $("f_warp_private_key").value="";
+  setMsg("warp_msg","warn","已应用，"+d.confirm_within_seconds+" 秒内点确认保留，否则自动回滚");
+  tick();tickWarp();
+ }catch(e){setMsg("warp_msg","bad","启用失败："+e.message);}
+};
+$("btn_warp_off").onclick=async()=>{
+ if(!confirm("关闭 WARP？将恢复 LAN 直连外网和原 DNS，60 秒内不确认自动回滚到启用状态。"))return;
+ try{
+  const d=await post("/api/apply","warp_enabled=0");
+  setMsg("warp_msg","warn","已关闭，"+d.confirm_within_seconds+" 秒内点确认保留");
+  tick();tickWarp();
+ }catch(e){setMsg("warp_msg","bad","关闭失败："+e.message);}
+};
 async function tickSys(){
  try{
   const r=await fetch("/api/services",{headers:writeHeaders()});
@@ -3547,6 +4099,10 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
             Some(err) => err,
             None => (200, "application/json", cron_json()),
         },
+        ("GET", "/api/warp") => match write_gate(s) {
+            Some(err) => err,
+            None => (200, "application/json", warp_json(s)),
+        },
         ("GET", "/api/backup/list") => match write_gate(s) {
             Some(err) => err,
             None => (200, "application/json", backup_list_json(s)),
@@ -3647,6 +4203,13 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
                 Err(e) => json_err(400, &e),
             } }
         }
+        ("POST", "/api/warp/genkey") => {
+            if let Some(err) = write_gate(s) { err }
+            else { match warp_genkey(s, &body) {
+                Ok(j) => (200, "application/json", j),
+                Err(e) => json_err(409, &e),
+            } }
+        }
         ("POST", "/api/rollback") => {
             if let Some(err) = write_gate(s) {
                 err
@@ -3733,6 +4296,14 @@ fn main() {
         "services" => Ok(services_json(&s)),
         "cron" => Ok(cron_json()),
         "backup-list" => Ok(backup_list_json(&s)),
+        "warp" => Ok(warp_json(&s)),
+        "warp-genkey" => {
+            if args[1..].iter().any(|a| a == "--yes") {
+                warp_genkey(&s, "confirm=yes")
+            } else {
+                warp_genkey(&s, "")
+            }
+        }
         "service" => {
             let name = args.get(1).map(|x| x.as_str()).unwrap_or("");
             let action = args.get(2).map(|x| x.as_str()).unwrap_or("");
@@ -3789,7 +4360,7 @@ fn main() {
             watchdog(&s, &token, |secs| thread::sleep(Duration::from_secs(secs.max(1))))
         }
         other => Err(format!(
-            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|rollback-latest|status|system|net|wifi|dhcp|firewall|logs|services|cron|backup-list|service <name> <action>|reboot --yes|backup|restore <name> --yes|cron-reboot <HH:MM|off>|serve|boot-recover|upgrade-check [sha256]|upgrade --yes [sha256]]")),
+            "unknown command {other}\nusage: owrt-ctrl [snapshot|apply k=v...|confirm|rollback|rollback-latest|status|system|net|wifi|dhcp|firewall|logs|services|cron|backup-list|service <name> <action>|reboot --yes|backup|restore <name> --yes|cron-reboot <HH:MM|off>|warp|warp-genkey [--yes]|serve|boot-recover|upgrade-check [sha256]|upgrade --yes [sha256]]")),
     };
     match result {
         Ok(msg) => { if !msg.is_empty() { println!("{msg}"); } }
@@ -4166,7 +4737,7 @@ mod tests {
         let (s, _root) = temp_settings("sysjson");
         let j = system_json(&s);
         // Unreadable /proc + failing df => nulls, still valid shape.
-        assert!(j.contains("\"stage\":8"), "{j}");
+        assert!(j.contains("\"stage\":9"), "{j}");
         assert!(j.contains("\"uptime_seconds\":null"), "{j}");
         assert!(j.contains("\"loadavg\":null"), "{j}");
         assert!(j.contains("\"total_kb\":null"), "{j}");
@@ -4454,7 +5025,7 @@ mod tests {
         env::set_var("OWRT_CTRL_IW_CMD", "");
         let j = wifi_json(&s);
         env::remove_var("OWRT_CTRL_IW_CMD");
-        assert!(j.contains("\"stage\":8"), "{j}");
+        assert!(j.contains("\"stage\":9"), "{j}");
         assert!(j.contains("\"key_present\":true"), "{j}");
         assert!(!j.contains("s3cret"), "key leaked: {j}");
         let _ = fs::remove_dir_all(&root);
@@ -4492,7 +5063,7 @@ mod tests {
         env::set_var("OWRT_CTRL_LOG_CMD", "");
         env::set_var("OWRT_CTRL_LEASES_FILE", root.join("no-leases").to_str().unwrap());
         for j in [net_json(&s), wifi_json(&s), dhcp_json(&s), firewall_json(&s), logs_json()] {
-            assert!(j.contains("\"stage\":8"), "{j}");
+            assert!(j.contains("\"stage\":9"), "{j}");
             assert!(j.contains("\"available\":false"), "{j}");
         }
         env::remove_var("OWRT_CTRL_IW_CMD");
@@ -4688,7 +5259,7 @@ mod tests {
         assert!(PANEL_HTML.contains("prefers-color-scheme"));
         assert!(PANEL_HTML.contains("createElement"));
         assert!(!PANEL_HTML.contains("innerHTML"));
-        assert!(PANEL_HTML.contains("阶段8"));
+        assert!(PANEL_HTML.contains("阶段9"));
     }
     #[test]
     fn stage7_logs_query_and_lease_filter() {
@@ -4954,7 +5525,7 @@ mod tests {
     }
     #[test]
     fn stage8_panel_system_card() {
-        assert!(PANEL_HTML.contains("阶段8"));
+        assert!(PANEL_HTML.contains("阶段9"));
         assert!(PANEL_HTML.contains("sys_services"));
         assert!(PANEL_HTML.contains("btn_backup"));
         assert!(PANEL_HTML.contains("btn_reboot"));
@@ -4962,8 +5533,147 @@ mod tests {
         assert!(PANEL_HTML.contains("log_filter"));
         assert!(!PANEL_HTML.contains("innerHTML"));
         let (s, _root) = stage8_settings("panel8");
-        assert!(services_json(&s).contains("\"stage\":8"));
-        assert!(backup_list_json(&s).contains("\"stage\":8"));
+        assert!(services_json(&s).contains("\"stage\":9"));
+        assert!(backup_list_json(&s).contains("\"stage\":9"));
+    }
+
+    // ---- stage 9: LuCI removal surface + WARP ----
+    const WARP_PUB: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    fn warp_body(extra: &str) -> String {
+        format!("warp_enabled=1&warp_peer_pubkey={}&warp_endpoint=\
+                 engage.cloudflareclient.com:2408&warp_address4=\
+                 172.16.0.2/32{extra}", url_encode(WARP_PUB))
+    }
+    fn url_encode(s: &str) -> String {
+        s.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")
+    }
+    #[test]
+    fn stage9_warp_validation() {
+        let (s, _root) = stage8_settings("warp9val");
+        // No private key anywhere -> refuse before transaction.
+        assert!(parse_apply_body_settings(&s, &warp_body("")).is_err());
+        // With pasted private key: full change set.
+        let c = parse_apply_body_settings(&s,
+            &warp_body(&format!("&warp_private_key={}", url_encode(WARP_PUB))))
+            .unwrap();
+        for want in ["network.warp=interface",
+                     "network.warp.proto=wireguard",
+                     "network.warp.disabled=0",
+                     "network.warp_peer=wireguard_warp",
+                     "firewall.warp_killswitch.target=DROP",
+                     "firewall.warp_fwd.dest=warp",
+                     "firewall.warp_v6block.family=ipv6",
+                     "dhcp.@dnsmasq[0].noresolv=1"] {
+            assert!(c.contains(&want.to_string()), "{want} in {c:?}");
+        }
+        assert!(c.iter().any(|x| x.starts_with("network.warp.private_key=")));
+        // Bad pubkey / endpoint / address / reserved / mtu.
+        let bad = |b: String| parse_apply_body_settings(&s, &b).is_err();
+        assert!(bad(warp_body("").replace(
+            &url_encode(WARP_PUB), "not-base64")));
+        assert!(bad(format!("warp_enabled=1&warp_peer_pubkey={}\
+            &warp_endpoint=noport&warp_address4=172.16.0.2/32",
+            url_encode(WARP_PUB))));
+        assert!(bad(format!("warp_enabled=1&warp_peer_pubkey={}\
+            &warp_endpoint=engage.cloudflareclient.com:2408\
+            &warp_address4=172.16.0.2/24", url_encode(WARP_PUB))));
+        assert!(bad(warp_body("&warp_reserved=1,2,300")));
+        assert!(bad(warp_body("&warp_mtu=9000")));
+        assert!(bad(warp_body("&warp_address6=2606:4700::2/64")));
+        // Partial group and arbitrary config text refused.
+        assert!(bad(format!("warp_enabled=1&warp_peer_pubkey={}",
+                            url_encode(WARP_PUB))));
+        assert!(bad("warp_config=%5BInterface%5D".into()));
+        assert!(bad("warp_enabled=2".into()));
+        assert!(bad("warp_enabled=1".into())); // not configured
+        assert!(bad("warp_enabled=0".into())); // nothing to disable
+        // v6 address present -> no v6 block rule.
+        let c6 = parse_apply_body_settings(&s, &warp_body(&format!(
+            "&warp_private_key={}&warp_address6=2606:4700:110::2/128",
+            url_encode(WARP_PUB)))).unwrap();
+        assert!(c6.contains(&"!delsec? firewall.warp_v6block".to_string()));
+        assert!(!c6.contains(
+            &"firewall.warp_v6block.family=ipv6".to_string()));
+    }
+    #[test]
+    fn stage9_warp_genkey_and_toggle() {
+        let _g = ENV_LOCK.lock().unwrap();
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
+        env::set_var("OWRT_CTRL_WARP_WAIT_S", "0");
+        let (s, root) = stage8_settings("warp9gen");
+        // Fake wg: genkey/pubkey/handshake from files.
+        let wg = root.join("wg");
+        fs::write(&wg, format!(
+            "#!/bin/sh\ncase \"$1\" in\n genkey) echo '{WARP_PUB}';;\n \
+             pubkey) cat >/dev/null; echo '{WARP_PUB}';;\n \
+             show) echo \"peerkey 1700000000\";;\nesac\n")).unwrap();
+        fs::set_permissions(&wg, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_WG_CMD", wg.display().to_string());
+        // Fake uci that records into config files is overkill; use
+        // the test uci stub pattern: apply writes via s.uci.
+        let j = warp_genkey(&s, "").unwrap();
+        assert!(j.contains("public_key"), "{j}");
+        assert!(!j.contains("private_key\":\""), "{j}");
+        confirm(&s).unwrap();
+        // Fake uci only appends comments; simulate stored key.
+        fs::write(s.config_dir.join("network"), format!(
+            "config interface 'warp'\n option proto 'wireguard'\n\
+             option private_key '{WARP_PUB}'\n")).unwrap();
+        // Overwrite needs confirm.
+        assert!(warp_genkey(&s, "").is_err());
+        warp_genkey(&s, "confirm=yes").unwrap();
+        rollback(&s).unwrap();
+        // Handshake check passes with fake wg, fails with zero.
+        assert!(warp_handshake_check().0);
+        let wg0 = root.join("wg0");
+        fs::write(&wg0, "#!/bin/sh\necho 'peerkey 0'\n").unwrap();
+        fs::set_permissions(&wg0, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_WG_CMD", wg0.display().to_string());
+        assert!(!warp_handshake_check().0);
+        env::remove_var("OWRT_CTRL_WG_CMD");
+        env::remove_var("OWRT_CTRL_WARP_WAIT_S");
+        env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
+    }
+    #[test]
+    fn stage9_warp_json_never_leaks_private_key() {
+        let (s, _root) = stage8_settings("warp9json");
+        fs::write(s.config_dir.join("network"), format!(
+            "config interface 'lan'\n option ipaddr '192.168.1.1'\n\
+             config interface 'warp'\n option proto 'wireguard'\n\
+             option private_key '{WARP_PUB}'\n option disabled '0'\n\
+             list addresses '172.16.0.2/32'\n\
+             config wireguard_warp 'warp_peer'\n\
+             option public_key '{WARP_PUB}'\n\
+             option endpoint_host 'engage.cloudflareclient.com'\n\
+             option endpoint_port '2408'\n")).unwrap();
+        let j = warp_json(&s);
+        assert!(j.contains("\"configured\":true"), "{j}");
+        assert!(j.contains("\"private_key_present\":true"), "{j}");
+        // Public key may show; the private value must not appear
+        // under a private_key field (same test value, check shape).
+        assert!(!j.contains("\"private_key\":\""), "{j}");
+        let n = net_json(&s);
+        assert!(n.contains("\"private_key_present\":true"), "{n}");
+        assert!(!n.contains("\"private_key\":\""), "{n}");
+        // Disable now allowed (configured), enable alone allowed.
+        assert!(parse_apply_body_settings(&s, "warp_enabled=0").is_ok());
+        assert!(parse_apply_body_settings(&s, "warp_enabled=1").is_ok());
+        let off = parse_apply_body_settings(&s, "warp_enabled=0").unwrap();
+        assert!(off.contains(&"network.warp.disabled=1".to_string()));
+        assert!(off.contains(
+            &"!delsec? firewall.warp_killswitch".to_string()));
+    }
+    #[test]
+    fn stage9_panel_warp_card_no_luci() {
+        assert!(PANEL_HTML.contains("阶段9"));
+        assert!(PANEL_HTML.contains("btn_warp_on"));
+        assert!(PANEL_HTML.contains("btn_warp_genkey"));
+        assert!(PANEL_HTML.contains("f_warp_private_key"));
+        assert!(!PANEL_HTML.contains("LuCI"));
+        assert!(!PANEL_HTML.contains("innerHTML"));
+        assert!(!SERVICE_WHITELIST.contains(&"uhttpd"));
+        assert!(SERVICE_WHITELIST.contains(&"cron"));
+        assert!(SERVICE_WHITELIST.contains(&"dropbear"));
     }
 
 }

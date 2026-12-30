@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# RustRouter stage 8 0.8.0 (stages 1-5 kept + low-risk writes): owrt-ctrl, Rust control plane beside the official
+# RustRouter stage 9 0.9.0 (LuCI removed, WARP switch): owrt-ctrl, Rust control plane beside the official
 # OpenWrt/ImmortalWrt base for Cudy TR3000 256MB v1 (512MB+256MB,
 # profile cudy_tr3000-256mb-v1). Kernel/drivers/procd/netifd/hostapd/
 # fw4/dnsmasq/ubus/sysupgrade stay official; Rust only orchestrates via
@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=owrt-ctrl
-PKG_VERSION:=0.8.0
+PKG_VERSION:=0.9.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
@@ -28,9 +28,9 @@ RUST_PREFER_DYNAMIC:=0
 define Package/owrt-ctrl
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 7)
+  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 9)
   URL:=https://github.com/lixiaoke6661/openwrt-tr3000-256mb
-  DEPENDS:=$(RUST_PKG_DEPENDS)
+  DEPENDS:=$(RUST_PKG_DEPENDS) +wireguard-tools +kmod-wireguard
 endef
 
 define Package/owrt-ctrl/description
@@ -47,7 +47,11 @@ define Package/owrt-ctrl/description
   sysupgrade -T, with pre-upgrade snapshot + config backup.
   Stage 5 adds read-only full coverage: token-gated GET
   /api/net|wifi|dhcp|firewall|logs + panel cards + CLI, parsing
-  UCI/leases/route/iw/logread, secrets never emitted. LuCI kept.
+  UCI/leases/route/iw/logread, secrets never emitted.
+  Stage 9 removes LuCI/uhttpd from the image: this panel on
+  :8081 is the only web UI (dropbear SSH fallback), and adds a
+  Cloudflare WARP switch on native WireGuard (whitelist field
+  import, on-router genkey, kill switch, handshake health).
   Does not replace netifd/hostapd/fw4/dnsmasq.
 endef
 
@@ -70,8 +74,6 @@ define Package/owrt-ctrl/install
 	$(INSTALL_BIN) ./files/etc/init.d/owrt-ctrl $(1)/etc/init.d/owrt-ctrl
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/etc/config/owrt-ctrl $(1)/etc/config/owrt-ctrl
-	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
-	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/owrt-ctrl.json $(1)/usr/share/rpcd/acl.d/owrt-ctrl.json
 endef
 
 $(eval $(call RustBinPackage,owrt-ctrl))

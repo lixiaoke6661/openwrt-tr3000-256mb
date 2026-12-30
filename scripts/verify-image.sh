@@ -1,5 +1,5 @@
 #!/bin/sh
-# Hard assertions for RustRouter stage 4 image. Missing artifact = failure.
+# Hard assertions for RustRouter stage 9 image (LuCI removed). Missing artifact = failure.
 # Usage: verify-image.sh IMAGE_DIR [ROOTFS_DIR]
 #   ROOTFS_DIR (build job): staging rootfs; readelf NEEDED of
 #     usr/sbin/owrt-ctrl is checked and recorded to IMAGE_DIR/needed.txt.
@@ -28,10 +28,15 @@ manifest=$(ls "$DIR"/*cudy_tr3000-256mb-v1*.manifest 2>/dev/null | head -n1 || t
 
 grep -Eq '^owrt-ctrl[[:space:]-]' "$manifest" \
   || { echo "FAIL: owrt-ctrl not in manifest"; grep -iE 'rust|owrt' "$manifest" || true; exit 1; }
-grep -Eq '^luci[[:space:]-]' "$manifest" \
-  || { echo "FAIL: luci not in manifest"; exit 1; }
-grep -Eq '^luci-ssl-openssl[[:space:]-]' "$manifest" \
-  || { echo "FAIL: luci-ssl-openssl not in manifest"; exit 1; }
+grep -Eq '^dropbear[[:space:]-]' "$manifest" \
+  || { echo "FAIL: dropbear not in manifest (SSH fallback required)"; exit 1; }
+grep -Eq '^wireguard-tools[[:space:]-]' "$manifest" \
+  || { echo "FAIL: wireguard-tools not in manifest"; exit 1; }
+if grep -Eq '^(luci|uhttpd)[[:space:]-]' "$manifest"; then
+  echo "FAIL: luci/uhttpd still in manifest (stage 9 removes LuCI)"
+  grep -E '^(luci|uhttpd)[[:space:]-]' "$manifest" || true
+  exit 1
+fi
 
 # --- NEEDED / libstd hard assertion ---
 needed_file="$DIR/needed.txt"
@@ -110,6 +115,6 @@ limit=$((235520 * 1024))
 [ "$size" -le "$limit" ] || { echo "FAIL: sysupgrade $size > IMAGE_SIZE $limit"; exit 1; }
 
 echo "OK sysupgrade=$sysupgrade size=$size limit=$limit"
-echo "OK manifest=$manifest contains owrt-ctrl, luci, luci-ssl-openssl"
+echo "OK manifest=$manifest contains owrt-ctrl, dropbear, wireguard-tools; no luci/uhttpd"
 [ -n "$initramfs" ] && echo "OK initramfs=$initramfs"
 sha256sum "$sysupgrade" "$manifest"
