@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# RustRouter stage 6 0.6.0 (stages 1-5 kept + low-risk writes): owrt-ctrl, Rust control plane beside the official
+# RustRouter stage 6 fix 0.6.1 (stages 1-5 kept + low-risk writes): owrt-ctrl, Rust control plane beside the official
 # OpenWrt/ImmortalWrt base for Cudy TR3000 256MB v1 (512MB+256MB,
 # profile cudy_tr3000-256mb-v1). Kernel/drivers/procd/netifd/hostapd/
 # fw4/dnsmasq/ubus/sysupgrade stay official; Rust only orchestrates via
@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=owrt-ctrl
-PKG_VERSION:=0.6.0
+PKG_VERSION:=0.6.1
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
@@ -28,7 +28,7 @@ RUST_PREFER_DYNAMIC:=0
 define Package/owrt-ctrl
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 6)
+  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 6 fix)
   URL:=https://github.com/lixiaoke6661/openwrt-tr3000-256mb
   DEPENDS:=$(RUST_PKG_DEPENDS)
 endef

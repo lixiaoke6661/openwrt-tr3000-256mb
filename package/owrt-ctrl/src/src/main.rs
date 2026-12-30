@@ -1,4 +1,4 @@
-//! owrt-ctrl stage 6: transactional config engine (stage 1) + status
+//! owrt-ctrl stage 6 fix (0.6.1): transactional config engine (stage 1) + status
 //! panel (stage 2) + controlled writes, beside the official OpenWrt
 //! base (kernel/drivers/procd/netifd/hostapd/fw4/dnsmasq/ubus/
 //! sysupgrade stay untouched). Rust only orchestrates via uci + init.d.
@@ -53,7 +53,12 @@
 //! txpower / encryption / key (key is write-only, never echoed),
 //! and a static DHCP lease (lease_name+lease_mac+lease_ip as a
 //! group, named section dhcp.host_<name>). No WAN/firewall writes
-//! yet (stage 7); LuCI still retained.
+//! yet (stage 7); LuCI still retained. Stage 6 fix (0.6.1):
+//! command errors redact secret option values (wifi key no longer
+//! echoes in HTTP errors); reload map fixed (dhcp->dnsmasq restart,
+//! firewall->firewall reload, system->system reload + sysntpd
+//! restart; previously dhcp/firewall reloaded network and NTP/
+//! timezone changes could stay inert).
 //! The confirm window uses monotonic uptime + boot_id (wall clock
 //! jumps / no RTC cannot expire or extend it; a reboot rolls back
 //! immediately). Std-only, zero external crates.
@@ -330,6 +335,20 @@ fn cmd_timeout() -> Duration {
     Duration::from_secs(env::var("OWRT_CTRL_CMD_TIMEOUT")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(10))
 }
+/// Redact secret option values (wifi key, PPPoE password, token)
+/// from an argument before it can reach an error message / HTTP
+/// response / log. Stage 6 fix (0.6.1): `uci set ...key=<secret>`
+/// failures used to echo the secret back to the caller.
+fn redact_arg(arg: &str) -> String {
+    if let Some((k, _)) = arg.split_once('=') {
+        let lk = k.to_ascii_lowercase();
+        if ["key", "password", "psk", "secret", "token"]
+            .iter().any(|w| lk.contains(w)) {
+            return format!("{k}=***");
+        }
+    }
+    arg.to_string()
+}
 fn run_cmd(prog: &str, args: &[&str]) -> Result<(), String> {
     run_cmd_timeout(prog, args, cmd_timeout())
 }
@@ -342,7 +361,9 @@ fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<(), S
         match child.try_wait() {
             Ok(Some(st)) => {
                 return if st.success() { Ok(()) }
-                    else { Err(format!("{prog} {} exit {st}", args.join(" "))) };
+                    else { Err(format!("{prog} {} exit {st}",
+                        args.iter().map(|a| redact_arg(a))
+                            .collect::<Vec<_>>().join(" "))) };
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
@@ -410,6 +431,21 @@ fn run_shell(cmd: &str) -> Result<(), String> {
 /// Reload only services for touched configs. OWRT_CTRL_RELOAD (all)
 /// or OWRT_CTRL_RELOAD_<CONFIG> (per config) override the defaults;
 /// an empty override means no reload.
+/// Default reload commands per touched config. Stage 6 fix
+/// (0.6.1): dhcp/firewall previously reloaded network (dnsmasq /
+/// fw4 never picked the change up reliably) and system never
+/// restarted sysntpd (NTP/timezone changes could stay inert).
+fn reload_cmds(cfg: &str) -> Option<Vec<String>> {
+    Some(match cfg {
+        "network" => vec!["/etc/init.d/network reload".into()],
+        "dhcp" => vec!["/etc/init.d/dnsmasq restart".into()],
+        "firewall" => vec!["/etc/init.d/firewall reload".into()],
+        "wireless" => vec!["/sbin/wifi reload".into()],
+        "system" => vec!["/etc/init.d/system reload".into(),
+                         "/etc/init.d/sysntpd restart".into()],
+        _ => return None,
+    })
+}
 fn reload_for(s: &Settings, touched: &[String]) -> Result<(), String> {
     if let Some(all) = &s.reload { return run_shell(all); }
     let mut done: Vec<String> = Vec::new();
@@ -420,17 +456,17 @@ fn reload_for(s: &Settings, touched: &[String]) -> Result<(), String> {
                 env::var("OWRT_CTRL_RELOAD_NETWORK")
             } else { Err(env::VarError::NotPresent) }
         }) {
-            Ok(v) => v,
-            Err(_) => match cfg.as_str() {
-                "network" | "dhcp" | "firewall" => "/etc/init.d/network reload".into(),
-                "wireless" => "/sbin/wifi reload".into(),
-                "system" => "/etc/init.d/system reload".into(),
-                _ => continue,
+            Ok(v) => vec![v],
+            Err(_) => match reload_cmds(cfg) {
+                Some(cmds) => cmds,
+                None => continue,
             },
         };
-        if !cmd.trim().is_empty() && !done.contains(&cmd) {
-            done.push(cmd.clone());
-            run_shell(&cmd)?;
+        for cmd in cmd {
+            if !cmd.trim().is_empty() && !done.contains(&cmd) {
+                done.push(cmd.clone());
+                run_shell(&cmd)?;
+            }
         }
     }
     Ok(())
@@ -3147,6 +3183,33 @@ mod tests {
         }
         assert!(PANEL_HTML.contains("只写不回显"));
         assert!(PANEL_HTML.contains("type=\"password\""));
+    }
+
+    // ---- stage 6 fix (0.6.1): secret redaction + reload map ----
+    #[test]
+    fn stage6fix_error_redacts_secrets() {
+        assert_eq!(redact_arg("wireless.@wifi-iface[0].key=hunter2"),
+            "wireless.@wifi-iface[0].key=***");
+        assert_eq!(redact_arg("network.wan.password=hunter2"),
+            "network.wan.password=***");
+        assert_eq!(redact_arg("network.lan.ipaddr=192.168.1.1"),
+            "network.lan.ipaddr=192.168.1.1");
+        let e = run_cmd("false",
+            &["set", "wireless.@wifi-iface[0].key=hunter2"]).unwrap_err();
+        assert!(!e.contains("hunter2"), "{e}");
+        assert!(e.contains("key=***"), "{e}");
+    }
+    #[test]
+    fn stage6fix_reload_mapping() {
+        assert_eq!(reload_cmds("dhcp").unwrap(),
+            vec!["/etc/init.d/dnsmasq restart".to_string()]);
+        assert_eq!(reload_cmds("firewall").unwrap(),
+            vec!["/etc/init.d/firewall reload".to_string()]);
+        assert!(reload_cmds("system").unwrap().iter()
+            .any(|c| c.contains("sysntpd")));
+        assert_eq!(reload_cmds("network").unwrap(),
+            vec!["/etc/init.d/network reload".to_string()]);
+        assert!(reload_cmds("bogus").is_none());
     }
 
 }
