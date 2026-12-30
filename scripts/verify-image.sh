@@ -51,7 +51,15 @@ if [ -n "$ROOTFS" ]; then
     ls "$ROOTFS/etc/rc.d"/S*owrt-ctrl >/dev/null 2>&1 \
       || { echo "FAIL: owrt-ctrl not enabled (no rc.d S*owrt-ctrl)"; exit 1; }
   fi
-  for p in www etc/init.d/uhttpd etc/config/luci; do
+  # base-files always creates an empty /www skeleton dir, so www
+  # itself is not LuCI residue; any file under it is.
+  if [ -e "$ROOTFS/www" ]; then
+    [ -d "$ROOTFS/www" ] || { echo "FAIL: www is not a directory in rootfs"; exit 1; }
+    www_files=$(find "$ROOTFS/www" -mindepth 1 | head -n 20)
+    [ -z "$www_files" ] || { echo "FAIL: www residue in rootfs:"; echo "$www_files"; exit 1; }
+    echo "OK www empty skeleton dir (base-files), no LuCI files"
+  fi
+  for p in etc/init.d/uhttpd etc/config/luci; do
     [ ! -e "$ROOTFS/$p" ] || { echo "FAIL: $p residue in rootfs"; exit 1; }
   done
   command -v readelf >/dev/null || { echo "FAIL: readelf not available"; exit 1; }
