@@ -1,12 +1,13 @@
 #!/bin/sh /etc/rc.common
-# owrt-ctrl stage 8 (0.8.0) procd service. Install as /etc/init.d/owrt-ctrl,
+# owrt-ctrl stage 9 fix (0.9.1) procd service. Install as /etc/init.d/owrt-ctrl,
 # binary at /usr/sbin/owrt-ctrl. Serves panel + HTTP API on :8081 and, on boot,
 # rolls back any transaction that was pending across a reboot/power loss.
 # Write auth always on: owrt-ctrl.main.token in /etc/config/owrt-ctrl
 # (no spaces) pins the token; empty = auto-generated /etc/owrt-ctrl/token.
-# POST /api/apply|confirm|rollback|upgrade-check|upgrade require
-# the X-Owrt-Token header. Upgrade image: /tmp/owrt-upgrade.bin only.
-# /api/system and /api/status also require it; panel + /healthz public.
+# All /api/* except panel + /healthz require X-Owrt-Token.
+# Upgrade image: /tmp/owrt-upgrade.bin (sha256 required to upgrade).
+# Optional owrt-ctrl.main.bind pins the listen address (default
+# 0.0.0.0; panel is plain HTTP, keep it on a trusted LAN).
 
 START=95
 STOP=10
@@ -22,21 +23,34 @@ start_service() {
 		/usr/sbin/owrt-ctrl boot-recover || logger -t owrt-ctrl "boot recovery failed"
 	fi
 
-	local enabled port token
+	local enabled port token bind
 	enabled=$(uci -q get owrt-ctrl.main.enabled)
-	[ "$enabled" = "0" ] && return 0
+	if [ "$enabled" = "0" ]; then
+		logger -t owrt-ctrl "WARNING disabled via UCI; panel off, SSH only"
+		return 0
+	fi
 	port=$(uci -q get owrt-ctrl.main.port)
 	case "$port" in ''|*[!0-9]*) port=8081;; esac
 	# Range check 1-65535 (length first: huge numbers overflow test).
 	[ "${#port}" -gt 5 ] && port=8081
 	[ "$port" -lt 1 ] || [ "$port" -gt 65535 ] && port=8081
+	case "$port" in 22|80|443)
+		logger -t owrt-ctrl "WARNING port $port conflicts; using 8081"
+		port=8081;;
+	esac
+	bind=$(uci -q get owrt-ctrl.main.bind)
+	case "$bind" in ''|*[!0-9.]*) bind=0.0.0.0;; esac
 	token="$(uci -q get owrt-ctrl.main.token)"
 	procd_open_instance
 	procd_set_param command /usr/sbin/owrt-ctrl serve
-	procd_set_param env OWRT_CTRL_ADDR=0.0.0.0:$port
+	procd_set_param env OWRT_CTRL_ADDR=$bind:$port
 	[ -n "$token" ] && procd_append_param env "OWRT_CTRL_TOKEN=$token"
-	procd_set_param respawn 3600 5 0
+	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger owrt-ctrl
 }

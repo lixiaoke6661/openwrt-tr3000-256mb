@@ -1,5 +1,5 @@
 #!/bin/sh
-# Hard assertions for RustRouter stage 9 image (LuCI removed). Missing artifact = failure.
+# Hard assertions for RustRouter stage 9 fix 0.9.1 image. Missing artifact = failure.
 # Usage: verify-image.sh IMAGE_DIR [ROOTFS_DIR]
 #   ROOTFS_DIR (build job): staging rootfs; readelf NEEDED of
 #     usr/sbin/owrt-ctrl is checked and recorded to IMAGE_DIR/needed.txt.
@@ -32,9 +32,9 @@ grep -Eq '^dropbear[[:space:]-]' "$manifest" \
   || { echo "FAIL: dropbear not in manifest (SSH fallback required)"; exit 1; }
 grep -Eq '^wireguard-tools[[:space:]-]' "$manifest" \
   || { echo "FAIL: wireguard-tools not in manifest"; exit 1; }
-if grep -Eq '^(luci|uhttpd)[[:space:]-]' "$manifest"; then
-  echo "FAIL: luci/uhttpd still in manifest (stage 9 removes LuCI)"
-  grep -E '^(luci|uhttpd)[[:space:]-]' "$manifest" || true
+if grep -Eq '^(luci|uhttpd|rpcd)[[:space:]-]' "$manifest"; then
+  echo "FAIL: luci/uhttpd/rpcd still in manifest (stage 9 removes LuCI)"
+  grep -E '^(luci|uhttpd|rpcd)[[:space:]-]' "$manifest" || true
   exit 1
 fi
 
@@ -45,6 +45,15 @@ if [ -n "$ROOTFS" ]; then
   [ -x "$bin" ] || { echo "FAIL: $bin missing/not executable in rootfs"; exit 1; }
   [ -x "$ROOTFS/etc/init.d/owrt-ctrl" ] || { echo "FAIL: etc/init.d/owrt-ctrl missing in rootfs"; exit 1; }
   [ -f "$ROOTFS/etc/config/owrt-ctrl" ] || { echo "FAIL: etc/config/owrt-ctrl missing in rootfs"; exit 1; }
+  if [ -d "$ROOTFS/etc/rc.d" ]; then
+    ls "$ROOTFS/etc/rc.d"/S*dropbear >/dev/null 2>&1 \
+      || { echo "FAIL: dropbear not enabled (no rc.d S*dropbear)"; exit 1; }
+    ls "$ROOTFS/etc/rc.d"/S*owrt-ctrl >/dev/null 2>&1 \
+      || { echo "FAIL: owrt-ctrl not enabled (no rc.d S*owrt-ctrl)"; exit 1; }
+  fi
+  for p in www etc/init.d/uhttpd etc/config/luci; do
+    [ ! -e "$ROOTFS/$p" ] || { echo "FAIL: $p residue in rootfs"; exit 1; }
+  done
   command -v readelf >/dev/null || { echo "FAIL: readelf not available"; exit 1; }
   readelf -d "$bin" | sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p' > "$needed_file"
   echo "owrt-ctrl NEEDED:"; cat "$needed_file"

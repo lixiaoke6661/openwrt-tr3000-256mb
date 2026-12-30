@@ -79,7 +79,7 @@
 //! (+ download, filename whitelist), /api/restore (tar entry
 //! validation, pre-restore snapshot, no pending) and /api/cron
 //! (preset daily-reboot toggle only, no arbitrary crontab).
-//! Stage 9 (0.9.0) removes LuCI/uhttpd from the image (this panel
+//! Stage 9 fix (0.9.1) is a thorough-fix pass over 0.9.0 (see README-stage9fix.md). Stage 9 (0.9.0) removes LuCI/uhttpd from the image (this panel
 //! on :8081 is the only web UI; dropbear SSH stays as fallback)
 //! and adds a Cloudflare WARP switch on native WireGuard:
 //! whitelist field import only (no arbitrary config text, no
@@ -165,11 +165,19 @@ impl Settings {
         Settings {
             config_dir: PathBuf::from(get("OWRT_CTRL_CONFIG_DIR", "/etc/config")),
             state_dir: PathBuf::from(get("OWRT_CTRL_STATE_DIR", "/etc/owrt-ctrl")),
-            uci: get("OWRT_CTRL_UCI", "uci"),
+            uci: { let v = get("OWRT_CTRL_UCI", "uci");
+                   if v.trim().is_empty() { "uci".into() } else { v } },
             reload: env::var("OWRT_CTRL_RELOAD").ok(),
-            timeout_s: get("OWRT_CTRL_CONFIRM_TIMEOUT", "60").parse().unwrap_or(60),
-            configs: get("OWRT_CTRL_CONFIGS", "network,wireless,firewall,dhcp,system")
-                .split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+            timeout_s: get("OWRT_CTRL_CONFIRM_TIMEOUT", "60").parse::<u64>()
+                .unwrap_or(60).clamp(10, 600),
+            configs: {
+                let v: Vec<String> = get("OWRT_CTRL_CONFIGS",
+                    "network,wireless,firewall,dhcp,system")
+                    .split(',').map(|s| s.trim().to_string())
+                    .filter(|s| valid_config_name(s)).collect();
+                if v.is_empty() { vec!["network".into(), "wireless".into(),
+                    "firewall".into(), "dhcp".into(), "system".into()] } else { v }
+            },
             token: env::var("OWRT_CTRL_TOKEN").ok().filter(|t| !t.is_empty()),
         }
     }
@@ -202,10 +210,62 @@ fn esc(s: &str) -> String {
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
 struct StateGuard { _mutex: MutexGuard<'static, ()>, _file: fs::File }
+fn valid_config_name(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 32
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    fs::File::open(dir).and_then(|d| d.sync_all())
+        .map_err(|e| format!("sync {}: {e}", dir.display()))
+}
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    if fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf)).is_err() {
+        // Fallback only if urandom is unavailable (never on Linux):
+        // mix time+pid so callers still get distinct values.
+        let seed = now_epoch() ^ ((std::process::id() as u64) << 32);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (seed >> ((i % 8) * 8)) as u8 ^ (i as u8).wrapping_mul(0x9e);
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+/// Atomic write via create_new random temp (0600 from open, no
+/// symlink following), fsync file, rename, fsync parent dir.
+fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+    let parent = path.parent().ok_or("no parent dir")?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for _ in 0..16 {
+        let tmp = parent.join(format!(".{name}.owrt-tmp-{}", random_hex(8)));
+        match fs::OpenOptions::new().write(true).create_new(true)
+            .mode(0o600).open(&tmp) {
+            Ok(mut f) => {
+                let r = (|| -> Result<(), String> {
+                    f.write_all(data).map_err(|e| e.to_string())?;
+                    f.set_permissions(fs::Permissions::from_mode(mode))
+                        .map_err(|e| e.to_string())?;
+                    f.sync_all().map_err(|e| e.to_string())?;
+                    drop(f);
+                    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+                    sync_dir(parent)
+                })();
+                if r.is_err() { let _ = fs::remove_file(&tmp); }
+                return r;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not create temp file".into())
+}
 fn ensure_state_dir(s: &Settings) -> Result<(), String> {
     fs::create_dir_all(&s.state_dir).map_err(|e| e.to_string())?;
-    // Snapshots may contain WiFi passwords: owner-only.
-    let _ = fs::set_permissions(&s.state_dir, fs::Permissions::from_mode(0o700));
+    // Snapshots may contain WiFi passwords: owner-only. Failure to
+    // tighten permissions refuses the write (0.9.1 A10).
+    fs::set_permissions(&s.state_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod state dir 0700: {e}"))?;
     Ok(())
 }
 /// Strict state lock for every write path. Any failure (state dir
@@ -223,10 +283,22 @@ fn lock_state(s: &Settings) -> Result<StateGuard, String> {
     let file = fs::OpenOptions::new().create(true).write(true)
         .mode(0o600).open(s.state_dir.join(".lock"))
         .map_err(|e| fail("open .lock", &e))?;
-    // LOCK_EX=2; blocking. A nonzero return means no cross-process
-    // lock: strict failure, never silent degradation.
-    if unsafe { flock(file.as_raw_fd(), 2) } != 0 {
-        return Err(fail("flock", &io::Error::last_os_error()));
+    // LOCK_EX|LOCK_NB with a bounded retry (0.9.1 B1): a wedged
+    // holder must not queue confirm/rollback/watchdog forever.
+    let lock_wait_s: u64 = env::var("OWRT_CTRL_LOCK_WAIT_S").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(30).clamp(1, 300);
+    let start = std::time::Instant::now();
+    loop {
+        if unsafe { flock(file.as_raw_fd(), 2 | 4) } == 0 { break; }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::WouldBlock {
+            return Err(fail("flock", &e));
+        }
+        if start.elapsed() >= Duration::from_secs(lock_wait_s) {
+            return Err(fail("flock timeout",
+                &format!("held by another process >{lock_wait_s}s")));
+        }
+        thread::sleep(Duration::from_millis(50));
     }
     Ok(StateGuard { _mutex: mutex, _file: file })
 }
@@ -264,74 +336,125 @@ fn pending_expired(p: &Pending) -> bool {
 /// snapshot CLI takes it) so pruning cannot race a transaction.
 fn snapshot(s: &Settings, label: &str) -> Result<PathBuf, String> {
     ensure_state_dir(s)?;
-    let stamp = format!("{}-{}", now_epoch(), std::process::id());
+    // Label is caller/CLI supplied: whitelist chars only (A9).
+    let label: String = label.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32).collect();
+    let label = if label.is_empty() { "snap".to_string() } else { label };
+    fs::create_dir_all(s.snapshots_dir()).map_err(|e| e.to_string())?;
+    fs::set_permissions(s.snapshots_dir(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod snapshots 0700: {e}"))?;
+    let stamp = format!("{}-{}-{}", now_epoch(), std::process::id(), random_hex(4));
     let base = s.snapshots_dir().join(format!("{stamp}-{label}"));
-    // Same-second/same-pid repeats must not overwrite an earlier
-    // snapshot (e.g. the pending one): pick a free suffix.
     let mut dir = base.clone();
     let mut n = 1;
-    while dir.exists() {
-        n += 1;
-        dir = PathBuf::from(format!("{}-{n}", base.display()));
-    }
-    fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let mut manifest = String::new();
-    for name in &s.configs {
-        let src = s.config_dir.join(name);
-        if src.is_file() {
-            fs::copy(&src, dir.join(name)).map_err(|e| format!("copy {}: {e}", src.display()))?;
-            let mode = fs::metadata(&src).map(|m| m.permissions().mode() & 0o7777)
-                .unwrap_or(0o644);
-            manifest.push_str(&format!("present {name} {mode:o}\n"));
-        } else {
-            manifest.push_str(&format!("absent {name}\n"));
+    loop {
+        // create_dir (not _all): never adopt a pre-planted dir (A12).
+        match fs::create_dir(&dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                n += 1;
+                dir = PathBuf::from(format!("{}-{n}", base.display()));
+            }
+            Err(e) => return Err(format!("mkdir {}: {e}", dir.display())),
         }
     }
-    fs::write(dir.join("MANIFEST"), manifest).map_err(|e| e.to_string())?;
-    prune_snapshots(s, 10);
+    let build = |dir: &Path| -> Result<(), String> {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let mut manifest = String::new();
+        for name in &s.configs {
+            if !valid_config_name(name) {
+                return Err(format!("invalid config name {name:?}"));
+            }
+            let src = s.config_dir.join(name);
+            // symlink_metadata: a symlinked config is not followed.
+            match fs::symlink_metadata(&src) {
+                Ok(md) if md.file_type().is_file() => {
+                    let data = fs::read(&src)
+                        .map_err(|e| format!("read {}: {e}", src.display()))?;
+                    // Snapshot copies are 0600 regardless of source
+                    // mode (they may hold secrets); restore mode is
+                    // recorded clamped to 0o777 (A2/A6/A10).
+                    atomic_write(&dir.join(name), &data, 0o600)?;
+                    let mode = md.permissions().mode() & 0o777;
+                    manifest.push_str(&format!("present {name} {mode:o}
+"));
+                }
+                Ok(_) => return Err(format!("config {name} is not a regular file")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    manifest.push_str(&format!("absent {name}
+"));
+                }
+                Err(e) => return Err(format!("stat {}: {e}", src.display())),
+            }
+        }
+        atomic_write(&dir.join("MANIFEST"), manifest.as_bytes(), 0o600)?;
+        sync_dir(dir)?;
+        sync_dir(&s.snapshots_dir())
+    };
+    if let Err(e) = build(&dir) {
+        // No half-built snapshot left to poison latest/prune (A4).
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    prune_snapshots_protect(s, 10, Some(&dir));
     Ok(dir)
 }
 
 fn restore(s: &Settings, dir: &Path) -> Result<(), String> {
     let manifest = fs::read_to_string(dir.join("MANIFEST"))
         .map_err(|e| format!("read manifest {}: {e}", dir.display()))?;
-    fs::create_dir_all(&s.config_dir).map_err(|e| e.to_string())?;
+    // Validate the whole MANIFEST before touching anything: it must
+    // cover exactly s.configs, no duplicates, no unknown lines,
+    // names whitelisted, modes clamped (A3/A6). A torn/tampered
+    // manifest is an error, never a silent partial restore.
+    let mut entries: Vec<(bool, String, u32)> = Vec::new();
     for line in manifest.lines() {
-        let mut it = line.split_whitespace();
-        match (it.next(), it.next(), it.next()) {
-            (Some("present"), Some(name), mode) => {
-                // Atomic restore: temp file in the same directory,
-                // restore mode, sync, rename over the live config.
-                let data = fs::read(dir.join(name))
-                    .map_err(|e| format!("restore {name}: {e}"))?;
-                let mode = mode.and_then(|m| u32::from_str_radix(m, 8).ok())
-                    .unwrap_or(0o644);
-                let tmp = s.config_dir
-                    .join(format!(".{name}.owrt-tmp-{}", std::process::id()));
-                {
-                    let mut f = fs::File::create(&tmp)
-                        .map_err(|e| format!("restore {name}: {e}"))?;
-                    f.write_all(&data).map_err(|e| format!("restore {name}: {e}"))?;
-                    f.set_permissions(fs::Permissions::from_mode(mode))
-                        .map_err(|e| format!("restore {name}: {e}"))?;
-                    f.sync_all().map_err(|e| format!("restore {name}: {e}"))?;
-                }
-                fs::rename(&tmp, s.config_dir.join(name))
-                    .map_err(|e| format!("restore {name}: {e}"))?;
+        if line.trim().is_empty() { continue; }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let (present, name, mode) = match parts.as_slice() {
+            ["present", name, mode] => (true, *name,
+                u32::from_str_radix(mode, 8)
+                    .map_err(|_| format!("bad mode in MANIFEST: {line}"))? & 0o777),
+            ["present", name] => (true, *name, 0o644),
+            ["absent", name] => (false, *name, 0),
+            _ => return Err(format!("bad MANIFEST line: {line:?}")),
+        };
+        if !valid_config_name(name) || !s.configs.iter().any(|c| c == name) {
+            return Err(format!("MANIFEST names unknown config {name:?}"));
+        }
+        if entries.iter().any(|(_, n, _)| n == name) {
+            return Err(format!("MANIFEST duplicates {name}"));
+        }
+        entries.push((present, name.to_string(), mode));
+    }
+    if entries.len() != s.configs.len() {
+        return Err(format!(
+            "MANIFEST covers {} of {} configs; refusing partial restore",
+            entries.len(), s.configs.len()));
+    }
+    fs::create_dir_all(&s.config_dir).map_err(|e| e.to_string())?;
+    for (present, name, mode) in &entries {
+        if *present {
+            let src = dir.join(name);
+            let md = fs::symlink_metadata(&src)
+                .map_err(|e| format!("restore {name}: {e}"))?;
+            if !md.file_type().is_file() {
+                return Err(format!("restore {name}: snapshot entry not a file"));
             }
-            (Some("absent"), Some(name), _) => {
-                // Did not exist at snapshot time: remove, never write
-                // an empty file. NotFound is fine.
-                match fs::remove_file(s.config_dir.join(name)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("restore absent {name}: {e}")),
-                }
+            let data = fs::read(&src)
+                .map_err(|e| format!("restore {name}: {e}"))?;
+            atomic_write(&s.config_dir.join(name), &data, *mode)?;
+        } else {
+            match fs::remove_file(s.config_dir.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("restore absent {name}: {e}")),
             }
-            _ => {}
         }
     }
-    Ok(())
+    sync_dir(&s.config_dir)
 }
 
 /// Snapshot dirs oldest-first by mtime (name as tiebreak). Name
@@ -350,32 +473,67 @@ fn snapshots_by_mtime(s: &Settings) -> Vec<PathBuf> {
     dirs.sort();
     dirs.into_iter().map(|(_, p)| p).collect()
 }
+#[allow(dead_code)]
 fn prune_snapshots(s: &Settings, keep: usize) {
+    prune_snapshots_protect(s, keep, None)
+}
+fn prune_snapshots_protect(s: &Settings, keep: usize, protect: Option<&Path>) {
     let dirs = snapshots_by_mtime(s);
     if dirs.len() <= keep { return; }
-    // The pending transaction's snapshot is never pruned: deleting
-    // it would make rollback impossible and wedge future applies.
-    let protected = read_pending(s).map(|p| p.snapshot);
-    let is_protected = |d: &Path| match &protected {
-        Some(p) => d == p.as_path()
-            || (d.file_name().is_some() && d.file_name() == p.file_name()),
-        None => false,
+    let pending_snap = read_pending(s).map(|p| p.snapshot);
+    let is_protected = |d: &Path| {
+        let hit = |p: &Path| d == p
+            || (d.file_name().is_some() && d.file_name() == p.file_name());
+        pending_snap.as_deref().map(hit).unwrap_or(false)
+            || protect.map(hit).unwrap_or(false)
     };
     let mut excess = dirs.len() - keep;
     for old in &dirs {
         if excess == 0 { break; }
         if is_protected(old) { continue; }
-        if fs::remove_dir_all(old).is_ok() { excess -= 1; }
+        match fs::remove_dir_all(old) {
+            Ok(()) => excess -= 1,
+            // Stop on failure: never delete newer snapshots to make
+            // up the count (A4); log instead of swallowing (C3).
+            Err(e) => {
+                eprintln!("owrt-ctrl: prune snapshot {}: {e}", old.display());
+                break;
+            }
+        }
     }
 }
 fn latest_snapshot(s: &Settings) -> Option<PathBuf> {
-    snapshots_by_mtime(s).pop()
+    // Only complete snapshots (MANIFEST present); fall back to the
+    // next newest instead of failing on a half-built dir (A4).
+    snapshots_by_mtime(s).into_iter().rev()
+        .find(|d| d.join("MANIFEST").is_file())
 }
 
 // ---------- external commands ----------
 fn cmd_timeout() -> Duration {
     Duration::from_secs(env::var("OWRT_CTRL_CMD_TIMEOUT")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(10))
+        .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(10).clamp(1, 120))
+}
+fn long_cmd_timeout() -> Duration {
+    // sysupgrade -b/-r/-T and tar on slow flash (B6/F3).
+    Duration::from_secs(env::var("OWRT_CTRL_LONG_CMD_TIMEOUT")
+        .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(120).clamp(10, 600))
+}
+extern "C" { fn setsid() -> i32; fn kill(pid: i32, sig: i32) -> i32; }
+/// Spawn in its own session/process group so a timeout can kill
+/// grandchildren (init.d forks) that inherit pipes (B1).
+fn spawn_grouped(cmd: &mut Command) -> io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| { setsid(); Ok(()) });
+    }
+    cmd.spawn()
+}
+fn kill_group(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    unsafe { kill(-pid, 9); }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 /// Redact secret option values (wifi key, PPPoE password, token)
 /// from an argument before it can reach an error message / HTTP
@@ -384,7 +542,8 @@ fn cmd_timeout() -> Duration {
 fn redact_arg(arg: &str) -> String {
     if let Some((k, _)) = arg.split_once('=') {
         let lk = k.to_ascii_lowercase();
-        if ["key", "password", "psk", "secret", "token"]
+        if ["key", "password", "passwd", "passphrase", "psk", "secret",
+            "token", "auth", "credential"]
             .iter().any(|w| lk.contains(w)) {
             return format!("{k}=***");
         }
@@ -395,9 +554,9 @@ fn run_cmd(prog: &str, args: &[&str]) -> Result<(), String> {
     run_cmd_timeout(prog, args, cmd_timeout())
 }
 fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<(), String> {
-    let mut child = Command::new(prog).args(args)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().map_err(|e| format!("run {prog}: {e}"))?;
+    let mut child = spawn_grouped(Command::new(prog).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()))
+        .map_err(|e| format!("run {prog}: {e}"))?;
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
@@ -409,8 +568,7 @@ fn run_cmd_timeout(prog: &str, args: &[&str], timeout: Duration) -> Result<(), S
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_group(&mut child);
                     return Err(format!("{prog} timed out after {}s", timeout.as_secs()));
                 }
                 thread::sleep(Duration::from_millis(50));
@@ -426,66 +584,92 @@ struct Captured { success: bool, stdout: String, stderr: String }
 fn run_capture_timeout(prog: &str, args: &[&str], timeout: Duration)
     -> Result<Captured, io::Error>
 {
-    let mut child = Command::new(prog).args(args)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn()?;
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let out_thr = thread::spawn(move || {
-        let mut v = Vec::new();
-        if let Some(p) = out_pipe.as_mut() { let _ = p.read_to_end(&mut v); }
-        v
-    });
-    let err_thr = thread::spawn(move || {
-        let mut v = Vec::new();
-        if let Some(p) = err_pipe.as_mut() { let _ = p.read_to_end(&mut v); }
-        v
-    });
+    run_capture_inner(prog, args, None, timeout)
+}
+fn run_capture_inner(prog: &str, args: &[&str], input: Option<&str>,
+    timeout: Duration) -> Result<Captured, io::Error>
+{
+    const CAP: usize = 1024 * 1024;
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = spawn_grouped(&mut cmd)?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        let data = format!("{text}
+").into_bytes();
+        thread::spawn(move || { let _ = stdin.write_all(&data); });
+    }
+    // Readers report via channel: join can never block forever on a
+    // grandchild holding the pipe; output capped at 1 MiB (B1/B5).
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    for is_out in [true, false] {
+        let tx = tx.clone();
+        let mut pipe: Option<Box<dyn Read + Send>> = if is_out {
+            child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)
+        } else {
+            child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)
+        };
+        thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(p) = pipe.as_mut() {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match p.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if v.len() < CAP {
+                                let take = (CAP - v.len()).min(n);
+                                v.extend_from_slice(&buf[..take]);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send((is_out, v));
+        });
+    }
+    drop(tx);
     let start = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_thr.join();
-                    let _ = err_thr.join();
+                    kill_group(&mut child);
                     return Err(io::Error::new(io::ErrorKind::TimedOut,
                         format!("{prog} timed out after {}s", timeout.as_secs())));
                 }
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(20));
             }
             Err(e) => return Err(e),
         }
     };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok((true, v)) => out = v,
+            Ok((false, v)) => err = v,
+            Err(_) => break, // grandchild holds pipe: detach, don't hang
+        }
+    }
     Ok(Captured {
         success: status.success(),
-        stdout: String::from_utf8_lossy(&out_thr.join().unwrap_or_default()).into_owned(),
-        stderr: String::from_utf8_lossy(&err_thr.join().unwrap_or_default()).into_owned(),
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
     })
 }
 /// Capture variant feeding `input` on stdin (wg pubkey).
 fn run_capture_stdin(prog: &str, args: &[&str], input: &str)
     -> Result<Captured, io::Error>
 {
-    let mut child = Command::new(prog).args(args)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
-        let _ = stdin.write_all(b"\n");
-    }
-    let out = child.wait_with_output()?;
-    Ok(Captured {
-        success: out.status.success(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    run_capture_inner(prog, args, Some(input), cmd_timeout())
 }
 fn run_shell(cmd: &str) -> Result<(), String> {
     let parts: Vec<&str> = cmd.split_whitespace().collect();
-    if parts.is_empty() { return Ok(()); }
+    if parts.is_empty() {
+        return Err("empty reload command configured".into());
+    }
     run_cmd(parts[0], &parts[1..])
 }
 /// Reload only services for touched configs. OWRT_CTRL_RELOAD (all)
@@ -507,23 +691,41 @@ fn reload_cmds(cfg: &str) -> Option<Vec<String>> {
     })
 }
 fn reload_for(s: &Settings, touched: &[String]) -> Result<(), String> {
-    if let Some(all) = &s.reload { return run_shell(all); }
+    if let Some(all) = &s.reload {
+        if all.trim().is_empty() {
+            return Err("OWRT_CTRL_RELOAD is empty; refusing to fake reload".into());
+        }
+        return run_shell(all);
+    }
+    // Dependency order: network before firewall/dhcp/wireless (B6).
+    let order = ["network", "firewall", "dhcp", "wireless", "system"];
+    let mut cfgs: Vec<&String> = touched.iter().collect();
+    cfgs.sort_by_key(|c| order.iter().position(|o| o == &c.as_str())
+        .unwrap_or(order.len()));
     let mut done: Vec<String> = Vec::new();
-    for cfg in touched {
+    for cfg in cfgs {
+        if !s.configs.iter().any(|c| c == cfg) {
+            return Err(format!("touched config {cfg} not in snapshot list"));
+        }
         let key = format!("OWRT_CTRL_RELOAD_{}", cfg.to_ascii_uppercase());
-        let cmd = match env::var(&key).or_else(|_| {
+        let cmds = match env::var(&key).or_else(|_| {
             if matches!(cfg.as_str(), "dhcp" | "firewall") {
                 env::var("OWRT_CTRL_RELOAD_NETWORK")
             } else { Err(env::VarError::NotPresent) }
         }) {
-            Ok(v) => vec![v],
+            Ok(v) => {
+                if v.trim().is_empty() {
+                    return Err(format!("{key} is empty; refusing to fake reload"));
+                }
+                vec![v]
+            }
             Err(_) => match reload_cmds(cfg) {
                 Some(cmds) => cmds,
-                None => continue,
+                None => return Err(format!("no reload mapping for config {cfg}")),
             },
         };
-        for cmd in cmd {
-            if !cmd.trim().is_empty() && !done.contains(&cmd) {
+        for cmd in cmds {
+            if !done.contains(&cmd) {
                 done.push(cmd.clone());
                 run_shell(&cmd)?;
             }
@@ -583,12 +785,15 @@ fn health_ok_expected(expected_lan_ip: Option<&str>) -> (bool, String) {
         }
     }
     let dns = env::var("OWRT_CTRL_DNS_NAME").unwrap_or_else(|_| "openwrt.org".into());
-    if !dns.trim().is_empty() {
+    static DNS_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+    if !dns.trim().is_empty() && DNS_INFLIGHT.load(Ordering::SeqCst) < 4 {
+        DNS_INFLIGHT.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = std::sync::mpsc::channel();
         let target = format!("{}:80", dns.trim());
         thread::spawn(move || {
             let _ = tx.send(target.to_socket_addrs()
                 .map(|mut it| it.next().is_some()));
+            DNS_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
         });
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(true)) => signals.push((true, "dns ok".into())),
@@ -692,7 +897,17 @@ fn health_ok_expected(expected_lan_ip: Option<&str>) -> (bool, String) {
     if signals.is_empty() && expected_lan_ip.is_none() {
         return (true, "no probes configured".into());
     }
-    let soft_ok = signals.is_empty() || signals.iter().any(|(ok, _)| *ok);
+    // B3: netifd-alive must not mask gateway+DNS both failing.
+    // When gateway/DNS probes are configured, at least one of those
+    // network signals must pass; service liveness alone is not soft-ok.
+    let net_signals: Vec<&(bool, String)> = signals.iter()
+        .filter(|(_, n)| n.starts_with("gateway") || n.starts_with("dns"))
+        .collect();
+    let soft_ok = if net_signals.is_empty() {
+        signals.is_empty() || signals.iter().any(|(ok, _)| *ok)
+    } else {
+        net_signals.iter().any(|(ok, _)| *ok)
+    };
     (necessary_ok && soft_ok, notes.join(", "))
 }
 
@@ -704,28 +919,42 @@ fn health_ok_expected(expected_lan_ip: Option<&str>) -> (bool, String) {
 /// degrades to a soft signal, explicitly noted.
 fn wan_address_check(s: &Settings) -> (bool, String) {
     let wait_s: u64 = env::var("OWRT_CTRL_WAN_WAIT_S").ok()
-        .and_then(|v| v.parse().ok()).unwrap_or(20);
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(20).clamp(0, 120);
+    let wan_sec = uci_file(s, "network").and_then(|secs| secs.into_iter()
+        .find(|x| x.typ == "interface" && x.name.as_deref() == Some("wan")));
+    let proto = wan_sec.as_ref().and_then(|x| x.get("proto")).unwrap_or("")
+        .to_string();
+    let static_ip = if proto == "static" {
+        wan_sec.as_ref().and_then(|x| x.get("ipaddr")).map(|v| v.to_string())
+    } else { None };
+    // PPPoE address lives on pppoe-wan, not the physical device (B2).
     let device = env::var("OWRT_CTRL_WAN_IFACE").ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| uci_file(s, "network").and_then(|secs| secs.iter()
-            .find(|x| x.typ == "interface" && x.name.as_deref() == Some("wan"))
-            .and_then(|x| x.get("device").map(|v| v.to_string()))))
+        .or_else(|| if proto == "pppoe" { Some("pppoe-wan".into()) } else { None })
+        .or_else(|| wan_sec.as_ref().and_then(|x| x.get("device"))
+            .map(|v| v.to_string()))
         .unwrap_or_else(|| "eth1".into());
     let cmd = env::var("OWRT_CTRL_WAN_ADDR_CMD")
         .unwrap_or_else(|_| format!("ip -4 addr show {device}"));
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     if parts.is_empty() {
-        return (true, "wan address check skipped (empty command)".into());
+        return (false, "wan address check failed (empty command)".into());
     }
     let start = std::time::Instant::now();
     loop {
         match run_capture_timeout(parts[0], &parts[1..], cmd_timeout()) {
             Ok(cap) if cap.success => {
-                let has = cap.stdout.lines().any(|l| {
-                    let t = l.trim();
-                    t.starts_with("inet ") && !t.contains("127.0.0.1")
-                });
-                if has {
+                let addrs: Vec<&str> = cap.stdout.lines()
+                    .filter_map(|l| l.trim().strip_prefix("inet "))
+                    .filter_map(|r| r.split_whitespace().next())
+                    .filter_map(|a| a.split('/').next())
+                    .filter(|a| *a != "127.0.0.1" && !a.starts_with("169.254."))
+                    .collect();
+                let ok = match &static_ip {
+                    Some(ip) => addrs.contains(&ip.as_str()),
+                    None => !addrs.is_empty(),
+                };
+                if ok {
                     return (true, format!("wan {device} has IPv4 address"));
                 }
             }
@@ -760,52 +989,126 @@ struct Pending {
     /// Legacy pending (wall-clock `deadline=` only, pre-0.3.1):
     /// treated as expired and rolled back immediately.
     legacy: bool,
+    /// Configs touched by the transaction (rollback reloads only
+    /// these); empty = unknown/legacy, reload all.
+    touched: Vec<String>,
     token: String,
 }
 fn write_pending(s: &Settings, p: &Pending) -> Result<(), String> {
     ensure_state_dir(s)?;
-    let body = format!(
-        "snapshot={}\ndeadline_uptime={}\nboot_id={}\ntoken={}\n",
-        p.snapshot.display(), p.deadline_uptime, p.boot_id, p.token);
-    let tmp = s.state_dir.join(format!("pending.tmp-{}", std::process::id()));
-    {
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true)
-            .mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+    if !p.deadline_uptime.is_finite() || p.deadline_uptime < 0.0 {
+        return Err("invalid pending deadline".into());
     }
-    fs::rename(&tmp, s.pending_file()).map_err(|e| e.to_string())?;
-    if let Ok(d) = fs::File::open(&s.state_dir) { let _ = d.sync_all(); }
-    Ok(())
+    let body = format!(
+        "snapshot={}
+deadline_uptime={}
+boot_id={}
+token={}
+touched={}
+",
+        p.snapshot.display(), p.deadline_uptime, p.boot_id, p.token,
+        p.touched.join(","));
+    atomic_write(&s.pending_file(), body.as_bytes(), 0o600)
 }
-fn read_pending(s: &Settings) -> Option<Pending> {
-    let text = fs::read_to_string(s.pending_file()).ok()?;
-    let mut snapshot = None;
-    let mut deadline_uptime = None;
-    let mut boot = String::new();
-    let mut legacy = false;
-    let mut token = None;
+/// Strict pending read: Ok(None) only when the file is absent.
+/// A present-but-corrupt pending is an error, never "no
+/// transaction" (A3). read_pending() below is the lenient wrapper
+/// for status/prune paths.
+fn read_pending_strict(s: &Settings) -> Result<Option<Pending>, String> {
+    let text = match fs::read_to_string(s.pending_file()) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read pending: {e}")),
+    };
+    let (mut snapshot, mut deadline_uptime, mut boot, mut legacy,
+         mut token, mut touched) = (None, None, String::new(), false,
+         None, Vec::new());
     for line in text.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            match k {
-                "snapshot" => snapshot = Some(PathBuf::from(v)),
-                "deadline_uptime" => deadline_uptime = v.parse().ok(),
-                "boot_id" => boot = v.to_string(),
-                "deadline" => legacy = true, // pre-0.3.1 wall clock
-                "token" => token = Some(v.to_string()),
-                _ => {}
+        if line.trim().is_empty() { continue; }
+        let (k, v) = line.split_once('=')
+            .ok_or_else(|| format!("corrupt pending line: {line:?}"))?;
+        match k {
+            "snapshot" => snapshot = Some(PathBuf::from(v)),
+            "deadline_uptime" => {
+                let d: f64 = v.parse()
+                    .map_err(|_| "corrupt pending deadline".to_string())?;
+                if !d.is_finite() || d < 0.0 {
+                    return Err("corrupt pending deadline".into());
+                }
+                deadline_uptime = Some(d);
             }
+            "boot_id" => boot = v.to_string(),
+            "deadline" => legacy = true,
+            "token" => token = Some(v.to_string()),
+            "touched" => touched = v.split(',')
+                .filter(|x| valid_config_name(x)).map(|x| x.to_string()).collect(),
+            _ => return Err(format!("corrupt pending key: {k}")),
         }
     }
-    Some(Pending {
-        snapshot: snapshot?,
+    let snapshot = snapshot.ok_or("corrupt pending: no snapshot")?;
+    let token = token.filter(|t| !t.is_empty())
+        .ok_or("corrupt pending: no token")?;
+    if deadline_uptime.is_none() && !legacy {
+        return Err("corrupt pending: no deadline".into());
+    }
+    Ok(Some(Pending {
+        snapshot,
         deadline_uptime: deadline_uptime.unwrap_or(0.0),
         boot_id: boot,
         legacy: legacy && deadline_uptime.is_none(),
-        token: token?,
-    })
+        touched,
+        token,
+    }))
+}
+fn read_pending(s: &Settings) -> Option<Pending> {
+    match read_pending_strict(s) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("owrt-ctrl: {e}");
+            // Corrupt pending still counts as pending for lenient
+            // callers (prune/status): synthesize an expired marker
+            // pointing nowhere so applies stay blocked via strict
+            // checks in apply/confirm/rollback.
+            Some(Pending {
+                snapshot: s.state_dir.join("CORRUPT-PENDING"),
+                deadline_uptime: 0.0,
+                boot_id: String::new(),
+                legacy: true,
+                touched: Vec::new(),
+                token: "corrupt".into(),
+            })
+        }
+    }
 }
 
+/// uci delete tolerating only "not found"; other failures (uci
+/// missing, timeout, permission) are real errors (A7).
+fn uci_delete_tolerant(s: &Settings, target: &str) -> Result<(), String> {
+    match run_capture_timeout(&s.uci, &["delete", target], cmd_timeout()) {
+        Ok(cap) if cap.success => Ok(()),
+        Ok(cap) => {
+            let err = format!("{} {}", cap.stderr, cap.stdout).to_ascii_lowercase();
+            if err.contains("not found") || err.contains("entry not found")
+                || err.contains("invalid argument") && err.contains("delete") {
+                Ok(())
+            } else {
+                Err(format!("uci delete {target}: {}",
+                    cap.stderr.trim()))
+            }
+        }
+        Err(e) => Err(format!("uci delete {target}: {e}")),
+    }
+}
+/// Rollback helper for apply failure paths: never claim "rolled
+/// back" when rollback itself failed (A1). On rollback failure the
+/// pending stays and the caller must spawn the watchdog to retry.
+fn apply_fail(s: &Settings, what: String) -> String {
+    match rollback_locked(s) {
+        Ok(_) => format!("{what}, rolled back"),
+        Err(e) => format!(
+            "{what}; ROLLBACK FAILED ({e}); pending kept, watchdog will retry"),
+    }
+}
 /// Apply `key=value` UCI changes transactionally.
 /// Returns the pending transaction the caller must confirm in time.
 fn apply(s: &Settings, changes: &[String]) -> Result<Pending, String> {
@@ -814,8 +1117,30 @@ fn apply(s: &Settings, changes: &[String]) -> Result<Pending, String> {
 }
 fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
     if changes.is_empty() { return Err("apply needs at least one key=value".into()); }
-    if read_pending(s).is_some() {
+    if read_pending_strict(s)?.is_some() {
         return Err("a transaction is already pending; confirm or rollback first".into());
+    }
+    if !matches!(marker_state(s), MarkerState::Absent) {
+        return Err("upgrade in progress (marker present); config writes refused".into());
+    }
+    if s.state_dir.join("reboot.pending").exists() {
+        return Err("reboot in progress; config writes refused".into());
+    }
+    // Validate every change targets a snapshotted config (A7).
+    let mut touched_pre: Vec<String> = Vec::new();
+    for ch in changes {
+        let body = ch.strip_prefix("!delsec? ").or_else(|| ch.strip_prefix("!delsec "))
+            .or_else(|| ch.strip_prefix("!del "))
+            .or_else(|| ch.strip_prefix("!addlist "))
+            .unwrap_or(ch);
+        let cfg = if body.starts_with("!zone ") { "firewall" }
+            else { body.split('.').next().unwrap_or("") };
+        if !s.configs.iter().any(|c| c == cfg) {
+            return Err(format!("change targets unsnapshotted config {cfg:?}"));
+        }
+        if !touched_pre.iter().any(|c| c == cfg) {
+            touched_pre.push(cfg.to_string());
+        }
     }
     // Fail safe before touching anything if the monotonic clock or
     // boot id is unreadable: no window can be enforced.
@@ -831,15 +1156,18 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
         deadline_uptime: now + s.timeout_s as f64 + APPLY_GRACE_S,
         boot_id: boot,
         legacy: false,
-        token: format!("{}-{}", now_epoch(), std::process::id()),
+        touched: touched_pre.clone(),
+        token: random_hex(16),
     };
     // Intent first: pending on disk BEFORE any UCI change, so power
     // loss mid-apply still rolls back at boot.
     write_pending(s, &pending)?;
+    let apply_start_epoch = now_epoch();
     let mut touched: Vec<String> = Vec::new();
     let mut expected_lan_ip: Option<String> = None;
-    let wan_changed = changes.iter()
-        .any(|c| c.starts_with("network.wan.proto="));
+    let wan_changed = changes.iter().any(|c| {
+        c.starts_with("network.wan.") || c.starts_with("!del network.wan.")
+    });
     let warp_enabling = changes.iter()
         .any(|c| c == "network.warp.disabled=0");
     let mut do_apply = || -> Result<(), String> {
@@ -849,9 +1177,7 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
             // "!addlist cfg.sec.key=value" for UCI list options
             // such as system.ntp.server. Plain changes stay set.
             if let Some(target) = ch.strip_prefix("!delsec? ") {
-                // Tolerant section delete (stage 9 WARP disable):
-                // section may legitimately be absent.
-                let _ = run_cmd(&s.uci, &["delete", target]);
+                uci_delete_tolerant(s, target)?;
                 let cfg = target.split('.').next().unwrap_or("").to_string();
                 if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
                 continue;
@@ -866,7 +1192,7 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
                 continue;
             }
             if let Some(target) = ch.strip_prefix("!del ") {
-                let _ = run_cmd(&s.uci, &["delete", target]);
+                uci_delete_tolerant(s, target)?;
                 let cfg = target.split('.').next().unwrap_or("").to_string();
                 if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
                 continue;
@@ -907,39 +1233,61 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
             if !cfg.is_empty() && !touched.contains(&cfg) { touched.push(cfg); }
         }
         for cfg in &touched { run_cmd(&s.uci, &["commit", cfg])?; }
+        // Configs that may hold secrets are owner-only (D9).
+        for cfg in ["network", "wireless"] {
+            if touched.iter().any(|c| c == cfg) {
+                let path = s.config_dir.join(cfg);
+                if path.exists() {
+                    fs::set_permissions(&path,
+                        fs::Permissions::from_mode(0o600))
+                        .map_err(|e| format!("chmod {cfg} 0600: {e}"))?;
+                }
+            }
+        }
         reload_for(s, &touched)
     };
     if let Err(e) = do_apply() {
-        let _ = rollback_locked(s);
-        return Err(format!("apply failed, rolled back: {e}"));
+        return Err(apply_fail(s, format!("apply failed: {e}")));
     }
     let (mut ok, mut why) = health_ok_expected(expected_lan_ip.as_deref());
+    if ok && touched.iter().any(|c| c == "wireless")
+        && env::var("OWRT_CTRL_HEALTH_SIMULATE").is_err()
+        && env::var("OWRT_CTRL_HEALTH_CMD").is_err() {
+        if service_alive("hostapd") {
+            why = format!("{why}; hostapd alive");
+        } else {
+            ok = false;
+            why = format!("{why}; hostapd NOT running after wireless change");
+        }
+    }
     if ok && wan_changed {
         let (wan_ok, wan_why) = wan_address_check(s);
         why = format!("{why}; {wan_why}");
         ok = wan_ok;
     }
     if ok && warp_enabling {
-        let (warp_ok, warp_why) = warp_handshake_check();
+        let peer = changes.iter()
+            .find_map(|c| c.strip_prefix("network.warp_peer.public_key="));
+        let (warp_ok, warp_why) = warp_handshake_check(apply_start_epoch, peer);
         why = format!("{why}; {warp_why}");
         ok = warp_ok;
     }
     if !ok {
-        let _ = rollback_locked(s);
-        return Err(format!("health probe failed after apply ({why}), rolled back"));
+        return Err(apply_fail(s,
+            format!("health probe failed after apply ({why})")));
     }
     // Confirm window starts now, with the full timeout available.
     match uptime_now() {
         Some(now) => {
             pending.deadline_uptime = now + s.timeout_s as f64;
+            pending.touched = touched.clone();
             if let Err(e) = write_pending(s, &pending) {
-                let _ = rollback_locked(s);
-                return Err(format!("refresh confirm window failed ({e}), rolled back"));
+                return Err(apply_fail(s,
+                    format!("refresh confirm window failed ({e})")));
             }
         }
         None => {
-            let _ = rollback_locked(s);
-            return Err("uptime unreadable after apply, rolled back".into());
+            return Err(apply_fail(s, "uptime unreadable after apply".into()));
         }
     }
     Ok(pending)
@@ -947,17 +1295,17 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
 
 fn confirm(s: &Settings) -> Result<(), String> {
     let _guard = lock_state(s)?;
-    let p = read_pending(s).ok_or("no pending transaction")?;
+    let p = read_pending_strict(s)?.ok_or("no pending transaction")?;
     if pending_expired(&p) {
-        let _ = rollback_locked(s);
-        return Err("confirm window expired; rolled back".into());
+        return Err(apply_fail(s, "confirm window expired".into()));
     }
-    fs::remove_file(s.pending_file()).map_err(|e| e.to_string())
+    fs::remove_file(s.pending_file()).map_err(|e| e.to_string())?;
+    sync_dir(&s.state_dir)
 }
 
 fn rollback(s: &Settings) -> Result<PathBuf, String> {
     let _guard = lock_state(s)?;
-    if read_pending(s).is_none() {
+    if read_pending_strict(s)?.is_none() {
         return Err("no pending transaction; use rollback-latest for explicit snapshot restore".into());
     }
     rollback_locked(s)
@@ -966,10 +1314,10 @@ fn rollback(s: &Settings) -> Result<PathBuf, String> {
 /// required). Never used by watchdog/boot paths.
 fn rollback_latest(s: &Settings) -> Result<PathBuf, String> {
     let _guard = lock_state(s)?;
-    if read_pending(s).is_some() { return rollback_locked(s); }
+    if read_pending_strict(s)?.is_some() { return rollback_locked(s); }
     let dir = latest_snapshot(s).ok_or("no snapshot")?;
     restore(s, &dir)?;
-    for cfg in &s.configs { let _ = run_cmd(&s.uci, &["revert", cfg]); }
+    for cfg in &s.configs { run_cmd(&s.uci, &["revert", cfg])?; }
     reload_services(s)?;
     Ok(dir)
 }
@@ -979,8 +1327,8 @@ fn rollback_latest(s: &Settings) -> Result<PathBuf, String> {
 /// On failure the pending file is kept for boot/manual retry.
 /// Caller holds the state lock.
 fn rollback_locked(s: &Settings) -> Result<PathBuf, String> {
-    let p = read_pending(s).ok_or("no pending transaction")?;
-    let dir = p.snapshot;
+    let p = read_pending_strict(s)?.ok_or("no pending transaction")?;
+    let dir = p.snapshot.clone();
     restore(s, &dir)?;
     let mut errors = Vec::new();
     for cfg in &s.configs {
@@ -988,16 +1336,22 @@ fn rollback_locked(s: &Settings) -> Result<PathBuf, String> {
             errors.push(format!("uci revert {cfg}: {e}"));
         }
     }
-    if let Err(e) = reload_services(s) { errors.push(e); }
-    // Health after rollback is reported via status, but does not
-    // keep pending: restore already happened, and keeping pending
-    // would wedge future applies when health itself is the fault.
+    // Reload only touched configs when known (B6): rolling back a
+    // hostname change must not bounce WiFi.
+    let reload_r = if p.touched.is_empty() {
+        reload_services(s)
+    } else {
+        reload_for(s, &p.touched)
+    };
+    if let Err(e) = reload_r { errors.push(e); }
     let _ = health_ok();
     if !errors.is_empty() {
         return Err(format!(
             "rollback incomplete (pending kept): {}", errors.join("; ")));
     }
-    let _ = fs::remove_file(s.pending_file());
+    fs::remove_file(s.pending_file())
+        .map_err(|e| format!("remove pending after rollback: {e}"))?;
+    sync_dir(&s.state_dir)?;
     Ok(dir)
 }
 
@@ -1014,9 +1368,10 @@ fn boot_recover(s: &Settings) -> Result<Option<String>, String> {
         eprintln!("owrt-ctrl: upgrade marker check at boot: {e}");
     }
     prune_backups(s, 3, None);
-    let p = match read_pending(s) {
-        Some(p) => p,
-        None => return Ok(None),
+    let p = match read_pending_strict(s) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(format!("{e}; manual intervention needed")),
     };
     if pending_expired(&p) {
         rollback_locked(s)?;
@@ -1031,19 +1386,55 @@ fn boot_recover(s: &Settings) -> Result<Option<String>, String> {
 /// with the seconds remaining; production sleeps, tests return at once
 /// with an already-expired deadline.
 fn watchdog<F: FnMut(u64)>(s: &Settings, token: &str, mut wait: F) -> Result<String, String> {
-    // Health probe and sleeping happen WITHOUT the state lock; the
-    // lock is taken only to re-verify and roll back.
-    let rollback_if_still_pending = |s: &Settings| -> Result<Option<PathBuf>, String> {
-        let _guard = lock_state(s)?;
-        match read_pending(s) {
-            Some(p) if p.token == token => Ok(Some(rollback_locked(s)?)),
-            _ => Ok(None),
+    // Single-instance guard per token (A8): a second watchdog for
+    // the same transaction exits instead of double-rolling-back.
+    let _wd_lock = {
+        let _ = ensure_state_dir(s);
+        let f = fs::OpenOptions::new().create(true).write(true).mode(0o600)
+            .open(s.state_dir.join(".watchdog.lock")).ok();
+        match f {
+            Some(f) if unsafe { flock(f.as_raw_fd(), 2 | 4) } == 0 => Some(f),
+            Some(_) => return Ok("another watchdog already running; exits".into()),
+            None => None,
         }
     };
+    let rollback_if_still_pending = |s: &Settings| -> Result<Option<PathBuf>, String> {
+        // Retry with backoff (A1): a transient reload/uci failure
+        // must not leave pending wedged with nobody retrying.
+        let mut last_err = String::new();
+        for attempt in 0..5 {
+            if attempt > 0 { thread::sleep(Duration::from_secs(2 << attempt)); }
+            let r = (|| -> Result<Option<PathBuf>, String> {
+                let _guard = lock_state(s)?;
+                match read_pending_strict(s)? {
+                    Some(p) if p.token == token => {
+                        // Re-check deadline under lock (A8): if the
+                        // window was refreshed, do not roll back.
+                        if !pending_expired(&p) && !p.legacy
+                            && boot_id().map(|b| b == p.boot_id).unwrap_or(false) {
+                            return Ok(None);
+                        }
+                        Ok(Some(rollback_locked(s)?))
+                    }
+                    _ => Ok(None),
+                }
+            })();
+            match r {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    last_err = e;
+                    eprintln!("owrt-ctrl: watchdog rollback attempt {}: {last_err}",
+                        attempt + 1);
+                }
+            }
+        }
+        Err(format!("watchdog rollback failed after retries: {last_err}"))
+    };
     loop {
-        let p = match read_pending(s) {
-            Some(p) if p.token == token => p,
-            _ => return Ok("confirmed or superseded; watchdog exits".into()),
+        let p = match read_pending_strict(s) {
+            Ok(Some(p)) if p.token == token => p,
+            Ok(_) => return Ok("confirmed or superseded; watchdog exits".into()),
+            Err(e) => return Err(e),
         };
         if pending_expired(&p) && (p.legacy || boot_id().map(|b| b != p.boot_id).unwrap_or(true)) {
             return match rollback_if_still_pending(s)? {
@@ -1061,7 +1452,17 @@ fn watchdog<F: FnMut(u64)>(s: &Settings, token: &str, mut wait: F) -> Result<Str
         }
         let (ok, why) = health_ok();
         if !ok {
-            return match rollback_if_still_pending(s)? {
+            // Health-triggered rollback bypasses the deadline
+            // re-check by expiring the pending first is wrong; use
+            // direct locked rollback for this branch.
+            let r = (|| -> Result<Option<PathBuf>, String> {
+                let _guard = lock_state(s)?;
+                match read_pending_strict(s)? {
+                    Some(p) if p.token == token => Ok(Some(rollback_locked(s)?)),
+                    _ => Ok(None),
+                }
+            })();
+            return match r? {
                 Some(dir) => Ok(format!(
                     "health failed ({why}): rolled back to {}", dir.display())),
                 None => Ok("confirmed or superseded; watchdog exits".into()),
@@ -1071,20 +1472,35 @@ fn watchdog<F: FnMut(u64)>(s: &Settings, token: &str, mut wait: F) -> Result<Str
     }
 }
 
-fn spawn_watchdog(token: &str) {
-    if env::var("OWRT_CTRL_NO_WATCHDOG").as_deref() == Ok("1") { return; }
-    if let Ok(exe) = env::current_exe() {
-        // Detached child; env (paths/commands) is inherited.
-        let _ = Command::new(exe).args(["watchdog", token])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
+fn spawn_watchdog(token: &str) -> Result<(), String> {
+    if env::var("OWRT_CTRL_NO_WATCHDOG").as_deref() == Ok("1") { return Ok(()); }
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    // Token via env, not argv (/proc cmdline visible) (A9).
+    Command::new(exe).arg("watchdog")
+        .env("OWRT_CTRL_WATCHDOG_TOKEN", token)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|e| format!("spawn watchdog: {e}"))?;
+    Ok(())
 }
 
+fn health_ok_cached() -> (bool, String) {
+    static CACHE: Mutex<Option<(std::time::Instant, bool, String)>> =
+        Mutex::new(None);
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ok, why)) = &*cache {
+            if at.elapsed() < Duration::from_secs(2) {
+                return (*ok, why.clone());
+            }
+        }
+    }
+    let r = health_ok();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some((std::time::Instant::now(), r.0, r.1.clone()));
+    r
+}
 fn status_json(s: &Settings) -> String {
-    let (ok, why) = health_ok();
+    let (ok, why) = health_ok_cached();
     let pending = match read_pending(s) {
         Some(p) => format!(
             "{{\"snapshot\":\"{}\",\"deadline_uptime\":{},\"seconds_left\":{}}}",
@@ -1092,8 +1508,11 @@ fn status_json(s: &Settings) -> String {
             uptime_now().map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(0)),
         None => "null".to_string(),
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"upgrade\":{}}}",
-        ok, esc(&why), pending, upgrade_json(s))
+    let boot_error = BOOT_ERROR.lock().ok()
+        .and_then(|g| g.clone());
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"version\":\"0.9.1\",\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"boot_error\":{},\"upgrade\":{}}}",
+        ok, esc(&why), pending, jstr(boot_error.as_deref()),
+        upgrade_json(s))
 }
 
 // ---------- stage 2: read-only system stats (/proc + df) ----------
@@ -1105,7 +1524,10 @@ fn parse_uptime(text: &str) -> Option<f64> {
 }
 fn parse_loadavg(text: &str) -> Option<[f64; 3]> {
     let mut it = text.split_whitespace();
-    Some([it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?])
+    let v = [it.next()?.parse().ok()?, it.next()?.parse().ok()?,
+             it.next()?.parse().ok()?];
+    if v.iter().all(|x: &f64| x.is_finite() && *x >= 0.0) { Some(v) }
+    else { None }
 }
 /// Returns (MemTotal, MemFree, MemAvailable) in kB; each may be None.
 fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
@@ -1145,7 +1567,9 @@ fn parse_df(text: &str) -> Option<(u64, u64, u64, String)> {
     let line = text.lines().filter(|l| !l.trim().is_empty()).last()?;
     let f: Vec<&str> = line.split_whitespace().collect();
     if f.len() < 6 { return None; }
-    Some((f[1].parse().ok()?, f[2].parse().ok()?, f[3].parse().ok()?, f[5].to_string()))
+    // Mount point may contain spaces: take the remainder (H4).
+    Some((f[1].parse().ok()?, f[2].parse().ok()?, f[3].parse().ok()?,
+          f[5..].join(" ")))
 }
 
 fn proc_text(name: &str) -> Option<String> {
@@ -1156,9 +1580,10 @@ fn disk_stats() -> Option<(u64, u64, u64, String)> {
     let cmd = env::var("OWRT_CTRL_DF_CMD").unwrap_or_else(|_| "df -k /".into());
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     if parts.is_empty() { return None; }
-    let out = Command::new(parts[0]).args(&parts[1..]).output().ok()?;
-    if !out.status.success() { return None; }
-    parse_df(&String::from_utf8_lossy(&out.stdout))
+    let cap = run_capture_timeout(parts[0], &parts[1..],
+        Duration::from_secs(3)).ok()?;
+    if !cap.success { return None; }
+    parse_df(&cap.stdout)
 }
 fn jnum<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map(|x| x.to_string()).unwrap_or_else(|| "null".into())
@@ -1184,7 +1609,7 @@ fn system_json(s: &Settings) -> String {
         .map(|(n, rx, tx)| format!(
             "{{\"name\":\"{}\",\"rx_bytes\":{rx},\"tx_bytes\":{tx}}}", esc(n)))
         .collect::<Vec<_>>().join(",");
-    let (ok, why) = health_ok();
+    let (ok, why) = health_ok_cached();
     let pending = match read_pending(s) {
         Some(p) => format!(
             "{{\"snapshot\":\"{}\",\"deadline_uptime\":{},\"seconds_left\":{}}}",
@@ -1193,7 +1618,7 @@ fn system_json(s: &Settings) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"service\":\"owrt-ctrl\",\"stage\":9,\"uptime_seconds\":{},\
+        "{{\"service\":\"owrt-ctrl\",\"stage\":9,\"version\":\"0.9.1\",\"uptime_seconds\":{},\
          \"loadavg\":{load_json},\
          \"memory\":{{\"total_kb\":{},\"free_kb\":{},\"available_kb\":{}}},\
          \"disk\":{disk_json},\"interfaces\":[{ifaces_json}],\
@@ -1217,19 +1642,31 @@ struct UciSection {
 }
 impl UciSection {
     fn get(&self, key: &str) -> Option<&str> {
-        self.options.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        // libuci: last duplicate option wins (H1).
+        self.options.iter().rev().find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
     fn list(&self, key: &str) -> Vec<&str> {
-        self.lists.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect()
+        // Merge list entries and a plain option form (H1): firewall
+        // zone network / wan dns may be either.
+        let mut v: Vec<&str> = self.lists.iter()
+            .filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect();
+        if v.is_empty() {
+            if let Some(o) = self.get(key) {
+                v = o.split_whitespace().collect();
+            }
+        }
+        v
     }
     fn has_secret(&self) -> bool {
         self.options.iter().any(|(k, v)| is_secret_key(k) && !v.is_empty())
     }
 }
 fn is_secret_key(k: &str) -> bool {
-    matches!(k.to_ascii_lowercase().as_str(),
-        "key" | "psk" | "password" | "passphrase" | "secret" | "token"
-        | "private_key" | "preshared_key" | "auth_key" | "pin")
+    let lk = k.to_ascii_lowercase();
+    ["key", "psk", "password", "passwd", "passphrase", "secret",
+     "token", "auth", "credential", "pin"]
+        .iter().any(|w| lk.contains(w))
 }
 /// Tokenize one UCI line honoring single/double quotes and escapes.
 fn uci_tokens(line: &str) -> Vec<String> {
@@ -1320,22 +1757,34 @@ fn parse_leases(text: &str) -> Vec<Lease> {
 
 /// Default gateway from `ip route` text or /proc/net/route text.
 fn parse_default_gateway(text: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
     for line in text.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.first() == Some(&"default") {
             if let Some(pos) = f.iter().position(|x| *x == "via") {
-                return f.get(pos + 1).map(|s| s.to_string());
+                if let Some(gw) = f.get(pos + 1) {
+                    let metric = f.iter().position(|x| *x == "metric")
+                        .and_then(|i| f.get(i + 1))
+                        .and_then(|v| v.parse().ok()).unwrap_or(0);
+                    if best.as_ref().map(|(m, _)| metric < *m).unwrap_or(true) {
+                        best = Some((metric, gw.to_string()));
+                    }
+                }
             }
         }
-        // /proc/net/route: Iface Destination Gateway Flags ... (hex LE)
-        if f.len() >= 4 && f[1] == "00000000" && f[2] != "00000000" {
+        if f.len() >= 3 && f[1] == "00000000" && f[2] != "00000000" {
             if let Ok(v) = u32::from_str_radix(f[2], 16) {
                 let b = v.to_le_bytes();
-                return Some(format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]));
+                let metric: u32 = f.get(6).and_then(|x| x.parse().ok())
+                    .unwrap_or(0);
+                let gw = format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
+                if best.as_ref().map(|(m, _)| metric < *m).unwrap_or(true) {
+                    best = Some((metric, gw));
+                }
             }
         }
     }
-    None
+    best.map(|(_, gw)| gw)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1359,10 +1808,12 @@ fn parse_stations(text: &str) -> Vec<Station> {
             match k.trim() {
                 "signal" => st.signal_dbm =
                     v.split_whitespace().next().and_then(|x| x.parse().ok()),
-                "rx bitrate" => st.rx_mbit =
-                    v.split_whitespace().next().and_then(|x| x.parse().ok()),
-                "tx bitrate" => st.tx_mbit =
-                    v.split_whitespace().next().and_then(|x| x.parse().ok()),
+                "rx bitrate" => st.rx_mbit = v.split_whitespace().next()
+                    .and_then(|x| x.parse::<f64>().ok())
+                    .filter(|x| x.is_finite()),
+                "tx bitrate" => st.tx_mbit = v.split_whitespace().next()
+                    .and_then(|x| x.parse::<f64>().ok())
+                    .filter(|x| x.is_finite()),
                 "connected time" => st.connected_seconds =
                     v.split_whitespace().next().and_then(|x| x.parse().ok()),
                 _ => {}
@@ -1373,21 +1824,41 @@ fn parse_stations(text: &str) -> Vec<Station> {
 }
 
 fn redact_log_line(line: &str) -> String {
-    // Best-effort: mask value after key=/password=/psk= style tokens.
-    let mut out = String::with_capacity(line.len());
-    for tok in line.split_inclusive(char::is_whitespace) {
-        let lower = tok.to_ascii_lowercase();
-        let mut masked = false;
-        for pat in ["key=", "password=", "psk=", "passphrase=", "secret=", "token="] {
-            if let Some(pos) = lower.find(pat) {
-                out.push_str(&tok[..pos + pat.len()]);
-                out.push_str("***");
-                if tok.ends_with(char::is_whitespace) { out.push(' '); }
-                masked = true;
-                break;
+    // Mask key=value, key: value, "key":"value", Bearer tokens and
+    // long base64 key material (H5). Values with spaces: mask to
+    // end of line for password-style keys.
+    let lower = line.to_ascii_lowercase();
+    for pat in ["password", "passwd", "passphrase", "private_key",
+                "preshared_key", "secret", "token", "psk", "api_key",
+                "auth_secret", "key"] {
+        if let Some(pos) = lower.find(pat) {
+            let rest = &line[pos + pat.len()..];
+            let sep = rest.len() - rest.trim_start_matches(
+                ['"', '\'', ' ', '=', ':', '\t']).len();
+            if sep > 0 || rest.starts_with(['=', ':']) {
+                return format!("{}{}***", &line[..pos + pat.len()],
+                    &rest[..sep]).chars().take(512).collect();
             }
         }
-        if !masked { out.push_str(tok); }
+    }
+    if let Some(pos) = lower.find("bearer ") {
+        return format!("{}Bearer ***", &line[..pos])
+            .chars().take(512).collect();
+    }
+    if let Some(pos) = lower.find("authorization") {
+        return format!("{}***", &line[..pos + "authorization".len()])
+            .chars().take(512).collect();
+    }
+    // Bare 44-char base64 WireGuard key material.
+    let mut out = String::with_capacity(line.len());
+    for tok in line.split_inclusive(char::is_whitespace) {
+        let t = tok.trim();
+        if t.len() == 44 && t.ends_with('=')
+            && t.bytes().all(|b| b.is_ascii_alphanumeric()
+                || matches!(b, b'+' | b'/' | b'=')) {
+            out.push_str("***");
+            if tok.ends_with(char::is_whitespace) { out.push(' '); }
+        } else { out.push_str(tok); }
     }
     out.chars().take(512).collect()
 }
@@ -1405,6 +1876,11 @@ fn run_env_cmd(var: &str, default: &str) -> Option<String> {
     if cap.success { Some(cap.stdout) } else { None }
 }
 
+fn stale_flag(s: &Settings) -> bool {
+    // Read-only views during a pending transaction may show a mix;
+    // label them stale instead of pretending consistency (C2/H2).
+    read_pending(s).is_some()
+}
 fn net_json(s: &Settings) -> String {
     let secs = uci_file(s, "network");
     let ifaces = secs.as_ref().map(|all| all.iter()
@@ -1421,8 +1897,8 @@ fn net_json(s: &Settings) -> String {
         .map(|(n, rx, tx)| format!(
             "{{\"name\":\"{}\",\"rx_bytes\":{rx},\"tx_bytes\":{tx}}}", esc(n)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
-        secs.is_some(), jstr(gateway.as_deref()))
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"stale\":{},\"interfaces\":[{ifaces}],\"default_gateway\":{},\"counters\":[{counters_json}]}}",
+        secs.is_some(), stale_flag(s), jstr(gateway.as_deref()))
 }
 
 fn wifi_json(s: &Settings) -> String {
@@ -1476,8 +1952,8 @@ fn wifi_json(s: &Settings) -> String {
         esc(&st.mac), esc(iface), jnum(st.signal_dbm), jnum(st.rx_mbit),
         jnum(st.tx_mbit), jnum(st.connected_seconds)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
-        secs.is_some(), stations_available)
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"stale\":{},\"devices\":[{devices}],\"interfaces\":[{ifaces}],\"stations_available\":{},\"stations\":[{stations_json}]}}",
+        secs.is_some(), stale_flag(s), stations_available)
 }
 
 fn dhcp_json(s: &Settings) -> String {
@@ -1501,13 +1977,13 @@ fn dhcp_json(s: &Settings) -> String {
     let now = now_epoch();
     let leases: Vec<Lease> = leases_text.as_deref().map(parse_leases)
         .unwrap_or_default().into_iter()
-        .filter(|l| l.expiry == 0 || l.expiry > now).collect();
+        .filter(|l| l.expiry == 0 || l.expiry > now).take(256).collect();
     let leases_json = leases.iter().map(|l| format!(
         "{{\"expiry\":{},\"mac\":\"{}\",\"ip\":\"{}\",\"hostname\":\"{}\"}}",
         l.expiry, esc(&l.mac), esc(&l.ip), esc(&l.hostname)))
         .collect::<Vec<_>>().join(",");
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
-        secs.is_some(), leases_text.is_some())
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"stale\":{},\"pools\":[{pools}],\"static_hosts\":[{hosts}],\"leases_available\":{},\"leases\":[{leases_json}]}}",
+        secs.is_some(), stale_flag(s), leases_text.is_some())
 }
 
 fn firewall_json(s: &Settings) -> String {
@@ -1522,8 +1998,8 @@ fn firewall_json(s: &Settings) -> String {
                 })
             .collect::<Vec<_>>().join(",")).unwrap_or_default()
     };
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
-        secs.is_some(),
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"available\":{},\"stale\":{},\"defaults\":[{}],\"zones\":[{}],\"forwardings\":[{}],\"rules\":[{}],\"redirects\":[{}]}}",
+        secs.is_some(), stale_flag(s),
         pick("defaults", &["input", "output", "forward", "syn_flood"]),
         // Stage 7 fix: zones also emit their network list.
         secs.as_ref().map(|all| all.iter().filter(|x| x.typ == "zone")
@@ -1553,12 +2029,15 @@ fn logs_json_query(query: &str) -> String {
             }
         }
     }
-    let default_cmd = format!("logread -l {limit}");
+    let fetch = if filter.is_empty() { limit } else { limit.saturating_mul(5).min(2500) };
+    let default_cmd = format!("logread -l {fetch}");
     let text = run_env_cmd("OWRT_CTRL_LOG_CMD", &default_cmd);
-    let mut lines = text.as_deref().map(|t| parse_logs(t, limit)).unwrap_or_default();
+    let mut lines = text.as_deref().map(|t| parse_logs(t, fetch)).unwrap_or_default();
     if !filter.is_empty() {
         let f = filter.to_ascii_lowercase();
         lines.retain(|l| l.to_ascii_lowercase().contains(&f));
+        let start = lines.len().saturating_sub(limit);
+        lines = lines.split_off(start);
     }
     let lines_json = lines.iter()
         .map(|l| format!("\"{}\"", esc(l))).collect::<Vec<_>>().join(",");
@@ -1582,20 +2061,40 @@ fn validate_hostname(v: &str) -> Result<(), String> {
     if v.starts_with('-') || v.ends_with('-') {
         return Err("hostname must not start or end with '-'".into());
     }
+    if v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("hostname must not be all numeric".into());
+    }
     Ok(())
 }
 fn validate_lan_ip(v: &str) -> Result<(), String> {
     let ip: std::net::Ipv4Addr = v.parse()
         .map_err(|_| format!("lan_ip {v:?} is not a valid IPv4 address"))?;
-    if ip.is_unspecified() || ip.is_broadcast() || ip.is_loopback()
-        || ip.is_multicast() || ip.is_link_local() {
-        return Err(format!("lan_ip {v} is not a usable LAN address"));
-    }
-    let o = ip.octets();
-    if o[3] == 0 || o[3] == 255 {
-        return Err(format!("lan_ip {v} looks like a network/broadcast address"));
+    if !ip.is_private() {
+        return Err(format!("lan_ip {v} must be a private address"));
     }
     Ok(())
+}
+/// Joint ip+mask check: not network/broadcast for the actual mask
+/// (C5). Returns (network, broadcast) as u32.
+fn subnet_bounds(ip: std::net::Ipv4Addr, mask: std::net::Ipv4Addr)
+    -> (u32, u32) {
+    let net = u32::from(ip) & u32::from(mask);
+    (net, net | !u32::from(mask))
+}
+fn check_host_in_subnet(ip: std::net::Ipv4Addr, mask: std::net::Ipv4Addr,
+    what: &str) -> Result<(), String> {
+    let (net, bcast) = subnet_bounds(ip, mask);
+    let v = u32::from(ip);
+    if v == net || v == bcast {
+        return Err(format!("{what} {ip} is the network/broadcast address"));
+    }
+    Ok(())
+}
+fn subnets_overlap(a_ip: std::net::Ipv4Addr, a_mask: std::net::Ipv4Addr,
+    b_ip: std::net::Ipv4Addr, b_mask: std::net::Ipv4Addr) -> bool {
+    let (a_net, a_bc) = subnet_bounds(a_ip, a_mask);
+    let (b_net, b_bc) = subnet_bounds(b_ip, b_mask);
+    a_net <= b_bc && b_net <= a_bc
 }
 fn validate_ssid(v: &str) -> Result<(), String> {
     if v.is_empty() || v.len() > 32 {
@@ -1607,7 +2106,7 @@ fn validate_ssid(v: &str) -> Result<(), String> {
     Ok(())
 }
 const APPLY_ALLOWED: &str = "hostname, lan_ip, lan_netmask, ssid, timezone, \
-    ntp_server, wifi_channel, wifi_txpower, wifi_encryption, wifi_key, \
+    ntp_server, wifi_device=0|1, wifi_channel, wifi_txpower, wifi_encryption, wifi_key, \
     dhcp_start, dhcp_limit, dhcp_leasetime, wan_proto=dhcp, \
     zone_{lan,wan}_{input,output,forward}, \
     lease_name+lease_mac+lease_ip (group), \
@@ -1636,7 +2135,8 @@ fn validate_zonename(v: &str) -> Result<(), String> {
 /// always be set together. Unknown zonenames are rejected before
 /// any transaction starts: a half-applied pair (new zonename, old
 /// POSIX) is exactly the bug this fixes, and guessing an offset
-/// could silently shift the clock. Use LuCI for zones not listed.
+/// could silently shift the clock. Zones not listed are rejected;
+/// pick the nearest listed zonename (no second web UI exists).
 const TIMEZONES: &[(&str, &str)] = &[
     ("UTC", "UTC0"), ("Etc/UTC", "UTC0"), ("GMT", "GMT0"),
     ("Etc/GMT", "GMT0"),
@@ -1703,12 +2203,29 @@ const TIMEZONES: &[(&str, &str)] = &[
     ("Africa/Johannesburg", "SAST-2"),
     ("Africa/Lagos", "WAT-1"), ("Africa/Nairobi", "EAT-3"),
 ];
-fn posix_timezone(zonename: &str) -> Option<&'static str> {
-    TIMEZONES.iter().find(|(z, _)| *z == zonename).map(|(_, p)| *p)
+fn posix_timezone(zonename: &str) -> Option<String> {
+    if let Some((_, p)) = TIMEZONES.iter().find(|(z, _)| *z == zonename) {
+        return Some(p.to_string());
+    }
+    // Etc/GMT+N means UTC-N (POSIX sign flips again): GMT+8 -> "<-08>8".
+    if let Some(rest) = zonename.strip_prefix("Etc/GMT") {
+        if let Ok(n) = rest.parse::<i32>() {
+            if (-14..=12).contains(&n) && n != 0 {
+                return Some(format!("<{:+03}>{}", -n, n));
+            }
+        }
+    }
+    None
 }
 fn validate_dns_name(v: &str) -> Result<(), String> {
+    let v = v.strip_suffix('.').unwrap_or(v);
     if v.is_empty() || v.len() > 253 {
         return Err("ntp_server must be a hostname".into());
+    }
+    // All-numeric dotted form must be a real IPv4, not 999.999.x.x.
+    if v.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return v.parse::<std::net::Ipv4Addr>()
+            .map(|_| ()).map_err(|_| format!("{v:?} is not a valid address"));
     }
     for label in v.split('.') {
         if label.is_empty() || label.len() > 63
@@ -1719,14 +2236,26 @@ fn validate_dns_name(v: &str) -> Result<(), String> {
     }
     Ok(())
 }
+#[allow(dead_code)]
 fn validate_wifi_channel(v: &str) -> Result<String, String> {
+    validate_wifi_channel_band(v, None)
+}
+fn validate_wifi_channel_band(v: &str, band: Option<&str>)
+    -> Result<String, String> {
     if v == "auto" { return Ok("auto".into()); }
     let n: u32 = v.parse().map_err(|_| format!("wifi_channel {v:?} invalid"))?;
-    const CH: &[u32] = &[1,2,3,4,5,6,7,8,9,10,11,12,13,14,
-        36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,
-        132,136,140,144,149,153,157,161,165];
-    if CH.contains(&n) { Ok(n.to_string()) }
-    else { Err(format!("wifi_channel {n} not in allowed channel list")) }
+    const CH24: &[u32] = &[1,2,3,4,5,6,7,8,9,10,11,12,13,14];
+    const CH5: &[u32] = &[36,40,44,48,52,56,60,64,100,104,108,112,116,
+        120,124,128,132,136,140,144,149,153,157,161,165];
+    let ok = match band {
+        Some("2.4") => CH24.contains(&n),
+        Some("5") => CH5.contains(&n),
+        _ => CH24.contains(&n) || CH5.contains(&n),
+    };
+    if ok { Ok(n.to_string()) }
+    else { Err(format!(
+        "wifi_channel {n} not valid for {} band",
+        band.unwrap_or("2.4/5GHz"))) }
 }
 fn validate_txpower(v: &str) -> Result<String, String> {
     let n: u32 = v.parse().map_err(|_| format!("wifi_txpower {v:?} invalid"))?;
@@ -1734,12 +2263,15 @@ fn validate_txpower(v: &str) -> Result<String, String> {
     else { Err("wifi_txpower must be 0-30 dBm".into()) }
 }
 fn validate_wifi_key(v: &str) -> Result<(), String> {
-    // WPA passphrase: write-only, never echoed in any response/log.
-    if v.len() < 8 || v.len() > 63 {
-        return Err("wifi_key must be 8-63 characters".into());
+    // WPA passphrase 8-63 bytes (UTF-8 allowed) or 64-hex raw PSK.
+    if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
     }
-    if !v.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        return Err("wifi_key must be printable ASCII".into());
+    if v.len() < 8 || v.len() > 63 {
+        return Err("wifi_key must be 8-63 characters (or 64-hex PSK)".into());
+    }
+    if v.chars().any(|c| c.is_control()) {
+        return Err("wifi_key must not contain control characters".into());
     }
     if v.starts_with(' ') || v.ends_with(' ') {
         return Err("wifi_key must not start or end with a space".into());
@@ -1790,7 +2322,9 @@ fn validate_port(v: &str, what: &str) -> Result<u16, String> {
 }
 fn validate_leasetime(v: &str) -> Result<(), String> {
     if v == "infinite" { return Ok(()); }
-    let (num, unit) = v.split_at(v.len().saturating_sub(1));
+    let unit = v.chars().last().map(|c| c.to_string()).unwrap_or_default();
+    let num = v.strip_suffix(unit.as_str()).unwrap_or("");
+    let unit = unit.as_str();
     let n: u32 = num.parse()
         .map_err(|_| format!("dhcp_leasetime {v:?} invalid, want e.g. 12h"))?;
     if n == 0 || n > 10000 || !matches!(unit, "s" | "m" | "h" | "d" | "w") {
@@ -1808,6 +2342,11 @@ fn wan_static_changes(ip: &str, mask: &str, gw: &str, dns: Option<&str>)
     let ip4 = validate_ipv4(ip, "wan_ip")?;
     let mask4 = validate_netmask(mask)?;
     let gw4 = validate_ipv4(gw, "wan_gateway")?;
+    if ip4 == gw4 {
+        return Err("wan_ip and wan_gateway must differ".into());
+    }
+    check_host_in_subnet(ip4, mask4, "wan_ip")?;
+    check_host_in_subnet(gw4, mask4, "wan_gateway")?;
     if u32::from(ip4) & u32::from(mask4) != u32::from(gw4) & u32::from(mask4) {
         return Err("wan_gateway is not in the wan_ip subnet".into());
     }
@@ -1815,13 +2354,15 @@ fn wan_static_changes(ip: &str, mask: &str, gw: &str, dns: Option<&str>)
         "network.wan.proto=static".into(),
         "!del network.wan.username".into(),
         "!del network.wan.password".into(),
+        "!del network.wan.mtu".into(),
+        "!del network.wan.metric".into(),
         format!("network.wan.ipaddr={ip}"),
         format!("network.wan.netmask={mask}"),
         format!("network.wan.gateway={gw}"),
+        "!del network.wan.dns".into(),
     ];
     if let Some(d) = dns {
         validate_ipv4(d, "wan_dns")?;
-        out.push("!del network.wan.dns".into());
         out.push(format!("!addlist network.wan.dns={d}"));
     }
     Ok(out)
@@ -1830,9 +2371,8 @@ fn wan_static_changes(ip: &str, mask: &str, gw: &str, dns: Option<&str>)
 /// messages deliberately carry no value).
 fn wan_pppoe_changes(user: &str, pass: &str) -> Result<Vec<String>, String> {
     if user.is_empty() || user.len() > 64
-        || !user.bytes().all(|b| b.is_ascii_alphanumeric()
-            || matches!(b, b'@' | b'.' | b'-' | b'_' | b'#')) {
-        return Err("wan_username invalid (1-64 chars: letters/digits/@ . - _ #)".into());
+        || !user.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err("wan_username invalid (1-64 printable chars, no spaces)".into());
     }
     if pass.is_empty() || pass.len() > 64
         || !pass.bytes().all(|b| (0x20..=0x7e).contains(&b))
@@ -1845,6 +2385,8 @@ fn wan_pppoe_changes(user: &str, pass: &str) -> Result<Vec<String>, String> {
         "!del network.wan.netmask".into(),
         "!del network.wan.gateway".into(),
         "!del network.wan.dns".into(),
+        "!del network.wan.mtu".into(),
+        "!del network.wan.metric".into(),
         format!("network.wan.username={user}"),
         format!("network.wan.password={pass}"),
     ])
@@ -1874,18 +2416,29 @@ fn fwd_changes(name: &str, sport: &str, dip: &str, dport: &str, proto: &str)
         format!("{sec}.proto={proto}"),
         format!("{sec}.target=DNAT"),
         format!("{sec}.enabled=1"),
+        format!("!del {sec}.src_ip"),
+        format!("!del {sec}.src_port"),
+        format!("!del {sec}.family"),
+        format!("!del {sec}.reflection"),
+        format!("!del {sec}.reflection_src"),
+        format!("!del {sec}.extra"),
     ])
 }
 /// Map one whitelisted form key to validated UCI change(s).
 /// lease_* keys are group-only and rejected here.
+#[allow(dead_code)]
 fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
+    whitelist_changes_dev(key, value, 0, 0, None)
+}
+fn whitelist_changes_dev(key: &str, value: &str, dev: usize, iface: usize,
+    band: Option<&str>) -> Result<Vec<String>, String> {
     Ok(match key {
         "hostname" => { validate_hostname(value)?;
             vec![format!("system.@system[0].hostname={value}")] }
         "lan_ip" => { validate_lan_ip(value)?;
             vec![format!("network.lan.ipaddr={value}")] }
         "ssid" => { validate_ssid(value)?;
-            vec![format!("wireless.@wifi-iface[0].ssid={value}")] }
+            vec![format!("wireless.@wifi-iface[{iface}].ssid={value}")] }
         "timezone" => { validate_zonename(value)?;
             // zonename + POSIX timezone as a pair; unknown zones
             // are refused here, before any transaction/snapshot.
@@ -1895,35 +2448,37 @@ fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
             vec![format!("system.@system[0].zonename={value}"),
                  format!("system.@system[0].timezone={posix}")] }
         "ntp_server" => { validate_dns_name(value)?;
+            let v = value.strip_suffix('.').unwrap_or(value);
             vec!["!del system.ntp.server".into(),
-                 format!("!addlist system.ntp.server={value}")] }
+                 format!("!addlist system.ntp.server={v}")] }
         "wifi_channel" => vec![format!(
-            "wireless.@wifi-device[0].channel={}", validate_wifi_channel(value)?)],
+            "wireless.@wifi-device[{dev}].channel={}",
+            validate_wifi_channel_band(value, band)?)],
         "wifi_txpower" => vec![format!(
-            "wireless.@wifi-device[0].txpower={}", validate_txpower(value)?)],
+            "wireless.@wifi-device[{dev}].txpower={}", validate_txpower(value)?)],
         "wifi_encryption" => {
             if !matches!(value, "psk2" | "sae" | "psk-mixed") {
                 return Err("wifi_encryption must be psk2, sae or psk-mixed".into());
             }
-            vec![format!("wireless.@wifi-iface[0].encryption={value}")]
+            vec![format!("wireless.@wifi-iface[{iface}].encryption={value}")]
         }
         "wifi_key" => { validate_wifi_key(value)?;
-            vec![format!("wireless.@wifi-iface[0].key={value}")] }
+            vec![format!("wireless.@wifi-iface[{iface}].key={value}")] }
         "lan_netmask" => { validate_netmask(value)?;
             vec![format!("network.lan.netmask={value}")] }
         "dhcp_start" => {
             let n: u32 = value.parse()
                 .map_err(|_| format!("dhcp_start {value:?} invalid"))?;
-            if !(2..=254).contains(&n) {
-                return Err("dhcp_start must be 2-254".into());
+            if !(1..=65534).contains(&n) {
+                return Err("dhcp_start must be 1-65534".into());
             }
             vec![format!("dhcp.lan.start={n}")]
         }
         "dhcp_limit" => {
             let n: u32 = value.parse()
                 .map_err(|_| format!("dhcp_limit {value:?} invalid"))?;
-            if !(1..=253).contains(&n) {
-                return Err("dhcp_limit must be 1-253".into());
+            if !(1..=65534).contains(&n) {
+                return Err("dhcp_limit must be 1-65534".into());
             }
             vec![format!("dhcp.lan.limit={n}")]
         }
@@ -1944,12 +2499,19 @@ fn whitelist_changes(key: &str, value: &str) -> Result<Vec<String>, String> {
         "zone_lan_input" | "zone_lan_output" | "zone_lan_forward"
         | "zone_wan_input" | "zone_wan_output" | "zone_wan_forward" => {
             validate_zone_policy(value)?;
+            if matches!(key, "zone_lan_input" | "zone_lan_output"
+                        | "zone_wan_output") && value != "ACCEPT" {
+                return Err(format!(
+                    "{key}={value} would lock out management/outbound;                      refused (self-lock protection)"));
+            }
             let mut it = key.split('_');
             let _ = it.next();
             let zone = it.next().unwrap_or("");
             let opt = it.next().unwrap_or("");
             vec![format!("!zone {zone} {opt}={value}")]
         }
+        "wifi_device" => return Err(
+            "wifi_device only modifies wifi_channel/wifi_txpower/ssid/             wifi_encryption/wifi_key in the same apply".into()),
         "lease_name" | "lease_mac" | "lease_ip" => return Err(
             "lease_name, lease_mac and lease_ip must be given together".into()),
         "wan_ip" | "wan_netmask" | "wan_gateway" | "wan_dns" => return Err(
@@ -2012,13 +2574,30 @@ fn b64_decode_32(v: &str, what: &str) -> Result<(), String> {
         i += 4;
     }
     if out != 32 { return Err(format!("{what} must decode to 32 bytes")); }
+    // Canonical encoding: final quantum unused bits must be zero,
+    // and an all-zero key is never a real WireGuard key.
+    let last = val(b[42]).ok_or_else(|| format!("{what} is not valid base64"))?;
+    if last & 0x03 != 0 {
+        return Err(format!("{what} is not canonical base64"));
+    }
+    if b[..43].iter().all(|c| *c == b'A') {
+        return Err(format!("{what} must not be all zero"));
+    }
     Ok(())
 }
 fn validate_warp_endpoint(v: &str) -> Result<(String, u16), String> {
+    if v.starts_with('[') {
+        return Err("warp_endpoint IPv6 literal not supported; use hostname or IPv4".into());
+    }
     let (host, port) = v.rsplit_once(':')
         .ok_or_else(|| "warp_endpoint must be host:port".to_string())?;
     let port = validate_port(port, "warp_endpoint port")?;
-    if host.parse::<std::net::Ipv4Addr>().is_err() {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        if ip.is_private() || ip.is_loopback() || ip.is_link_local()
+            || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            return Err("warp_endpoint must not be a private/local address".into());
+        }
+    } else {
         validate_dns_name(host)
             .map_err(|_| format!("warp_endpoint host {host:?} invalid"))?;
     }
@@ -2041,8 +2620,12 @@ fn validate_warp_address4(v: &str) -> Result<(), String> {
 fn validate_warp_address6(v: &str) -> Result<(), String> {
     let ip_str = v.strip_suffix("/128")
         .ok_or_else(|| "warp_address6 must be an IPv6 /128".to_string())?;
-    ip_str.parse::<std::net::Ipv6Addr>()
+    let ip: std::net::Ipv6Addr = ip_str.parse()
         .map_err(|_| format!("warp_address6 {v:?} is not a valid IPv6 /128"))?;
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast()
+        || (ip.segments()[0] & 0xffc0) == 0xfe80 {
+        return Err("warp_address6 must be a global tunnel address".into());
+    }
     Ok(())
 }
 fn validate_warp_reserved(v: &str) -> Result<Vec<String>, String> {
@@ -2068,11 +2651,23 @@ struct WarpParams<'a> {
     mtu: Option<&'a str>,
     dns: Option<&'a str>,
     private_key: Option<&'a str>,
+    /// Existing lan->wan forwarding section names to disable
+    /// (kill-switch double insurance, Marta A4).
+    lan_wan_forwardings: Vec<String>,
+    /// Other zone names (guest/IoT...) to block from wan while on.
+    other_zones: Vec<String>,
+    /// Pre-WARP DNS state to save for restore on disable (D3);
+    /// None = already enabled, keep previously saved state.
+    saved_dns: Option<SavedDns>,
 }
-/// Enable changes: network.warp + named peer section, firewall
-/// zone/forwarding/kill-switch (+IPv6 block when no v6 tunnel
-/// address), DNS forced into the tunnel. All one transaction;
-/// snapshot rollback restores network/firewall/dhcp together.
+#[derive(Clone, Default)]
+struct SavedDns {
+    dhcp_option: Vec<String>,
+    dnsmasq_server: Vec<String>,
+    noresolv: Option<String>,
+    ra_dns: Option<String>,
+    dns_service: Option<String>,
+}
 fn warp_enable_changes(p: &WarpParams) -> Result<Vec<String>, String> {
     b64_decode_32(p.peer_pubkey, "warp_peer_pubkey")?;
     let (host, port) = validate_warp_endpoint(p.endpoint)?;
@@ -2093,7 +2688,7 @@ fn warp_enable_changes(p: &WarpParams) -> Result<Vec<String>, String> {
         }
         None => 1280,
     };
-    let dns = p.dns.unwrap_or("1.1.1.1");
+    let dns = p.dns.filter(|d| !d.trim().is_empty()).unwrap_or("1.1.1.1");
     validate_ipv4(dns, "warp_dns")?;
     if let Some(k) = p.private_key { b64_decode_32(k, "warp_private_key")?; }
     let mut c = vec![
@@ -2110,15 +2705,20 @@ fn warp_enable_changes(p: &WarpParams) -> Result<Vec<String>, String> {
     }
     c.push(format!("network.warp.mtu={mtu}"));
     c.push("network.warp.disabled=0".into());
+    c.push("!del network.warp.dns".into());
+    c.push(format!("!addlist network.warp.dns={dns}"));
     c.push("network.warp_peer=wireguard_warp".into());
     c.push(format!("network.warp_peer.public_key={}", p.peer_pubkey));
     c.push(format!("network.warp_peer.endpoint_host={host}"));
     c.push(format!("network.warp_peer.endpoint_port={port}"));
     c.push("!del network.warp_peer.allowed_ips".into());
     c.push("!addlist network.warp_peer.allowed_ips=0.0.0.0/0".into());
-    c.push("!addlist network.warp_peer.allowed_ips=::/0".into());
+    if p.address6.is_some() {
+        c.push("!addlist network.warp_peer.allowed_ips=::/0".into());
+    }
     c.push("network.warp_peer.persistent_keepalive=25".into());
     c.push("network.warp_peer.route_allowed_ips=1".into());
+    c.push("!del network.warp_peer.preshared_key".into());
     c.push("!del network.warp_peer.reserved".into());
     for r in &reserved {
         c.push(format!("!addlist network.warp_peer.reserved={r}"));
@@ -2135,17 +2735,52 @@ fn warp_enable_changes(p: &WarpParams) -> Result<Vec<String>, String> {
     c.push("firewall.warp_fwd=forwarding".into());
     c.push("firewall.warp_fwd.src=lan".into());
     c.push("firewall.warp_fwd.dest=warp".into());
-    // Kill switch: DROP lan->wan forwarding while WARP is on.
-    // Original lan->wan forwarding section is left untouched;
-    // disabling WARP deletes this rule and restores direct path.
-    // Rule order vs forwarding needs real-device fw4 verification.
-    c.push("firewall.warp_killswitch=rule".into());
-    c.push("firewall.warp_killswitch.name=warp_killswitch".into());
-    c.push("firewall.warp_killswitch.src=lan".into());
-    c.push("firewall.warp_killswitch.dest=wan".into());
-    c.push("firewall.warp_killswitch.proto=all".into());
-    c.push("firewall.warp_killswitch.target=DROP".into());
-    c.push("firewall.warp_killswitch.enabled=1".into());
+    c.push("firewall.warp_fwd.enabled=1".into());
+    // Kill switch double insurance (A4/D1): DROP rule split by
+    // family + disable original lan->wan forwarding sections.
+    // fw4 chain order still needs real-device verification.
+    for (sec, fam) in [("warp_killswitch", "ipv4"),
+                       ("warp_killswitch6", "ipv6")] {
+        c.push(format!("firewall.{sec}=rule"));
+        c.push(format!("firewall.{sec}.name={sec}"));
+        c.push(format!("firewall.{sec}.src=lan"));
+        c.push(format!("firewall.{sec}.dest=wan"));
+        c.push(format!("firewall.{sec}.family={fam}"));
+        c.push(format!("firewall.{sec}.proto=all"));
+        c.push(format!("firewall.{sec}.target=DROP"));
+        c.push(format!("firewall.{sec}.enabled=1"));
+        c.push(format!("!del firewall.{sec}.src_ip"));
+        c.push(format!("!del firewall.{sec}.dest_ip"));
+    }
+    for fwd in &p.lan_wan_forwardings {
+        c.push(format!("firewall.{fwd}.enabled=0"));
+    }
+    // Router's own DNS must not leak direct (D1). Full output
+    // block would also kill the WireGuard endpoint handshake
+    // (dest=wan UDP), so block DNS/DoT ports only; other router
+    // output (NTP etc.) is a documented residual, real-device
+    // fw4 output-chain semantics still to verify.
+    for (sec, proto, dport) in [("warp_outblock", "tcpudp", "53"),
+                                ("warp_outblock_dot", "tcp", "853")] {
+        c.push(format!("firewall.{sec}=rule"));
+        c.push(format!("firewall.{sec}.name={sec}"));
+        c.push(format!("firewall.{sec}.dest=wan"));
+        c.push(format!("firewall.{sec}.proto={proto}"));
+        c.push(format!("firewall.{sec}.dest_port={dport}"));
+        c.push(format!("firewall.{sec}.target=DROP"));
+        c.push(format!("firewall.{sec}.enabled=1"));
+        c.push(format!("!del firewall.{sec}.src"));
+    }
+    for (i, zone) in p.other_zones.iter().enumerate() {
+        let sec = format!("warp_zoneblock{i}");
+        c.push(format!("firewall.{sec}=rule"));
+        c.push(format!("firewall.{sec}.name={sec}"));
+        c.push(format!("firewall.{sec}.src={zone}"));
+        c.push(format!("firewall.{sec}.dest=wan"));
+        c.push(format!("firewall.{sec}.proto=all"));
+        c.push(format!("firewall.{sec}.target=DROP"));
+        c.push(format!("firewall.{sec}.enabled=1"));
+    }
     if p.address6.is_none() {
         c.push("firewall.warp_v6block=rule".into());
         c.push("firewall.warp_v6block.name=warp_v6block".into());
@@ -2158,60 +2793,132 @@ fn warp_enable_changes(p: &WarpParams) -> Result<Vec<String>, String> {
     } else {
         c.push("!delsec? firewall.warp_v6block".into());
     }
-    // DNS into the tunnel: DHCP option 6 + dnsmasq upstream.
-    // NOTE: replaces dhcp.lan.dhcp_option list; disable clears
-    // these (snapshot rollback restores the exact prior state).
+    // Save pre-WARP DNS state for exact restore on disable (D3).
+    if let Some(saved) = &p.saved_dns {
+        c.push("dhcp.warp_saved=owrt_saved".into());
+        c.push("!del dhcp.warp_saved.dhcp_option".into());
+        for v in &saved.dhcp_option {
+            c.push(format!("!addlist dhcp.warp_saved.dhcp_option={v}"));
+        }
+        c.push("!del dhcp.warp_saved.server".into());
+        for v in &saved.dnsmasq_server {
+            c.push(format!("!addlist dhcp.warp_saved.server={v}"));
+        }
+        match &saved.noresolv {
+            Some(v) => c.push(format!("dhcp.warp_saved.noresolv={v}")),
+            None => c.push("!del dhcp.warp_saved.noresolv".into()),
+        }
+        match &saved.ra_dns {
+            Some(v) => c.push(format!("dhcp.warp_saved.ra_dns={v}")),
+            None => c.push("!del dhcp.warp_saved.ra_dns".into()),
+        }
+        match &saved.dns_service {
+            Some(v) => c.push(format!("dhcp.warp_saved.dns_service={v}")),
+            None => c.push("!del dhcp.warp_saved.dns_service".into()),
+        }
+    }
+    // DNS into the tunnel: DHCPv4 option 6, dnsmasq upstream, and
+    // odhcpd RA RDNSS off so clients get no carrier IPv6 DNS (D2).
+    // DoH/DoT from clients cannot be intercepted; panel says so.
     c.push("!del dhcp.lan.dhcp_option".into());
     c.push(format!("!addlist dhcp.lan.dhcp_option=6,{dns}"));
     c.push("dhcp.@dnsmasq[0].noresolv=1".into());
     c.push("!del dhcp.@dnsmasq[0].server".into());
     c.push(format!("!addlist dhcp.@dnsmasq[0].server={dns}"));
+    c.push("dhcp.lan.ra_dns=0".into());
+    c.push("dhcp.lan.dns_service=0".into());
     Ok(c)
 }
-/// Disable changes: interface off, forwarding/kill-switch/v6
-/// block removed, DNS forcing cleared. Zone/peer/config kept so
-/// re-enable is one switch; snapshot rollback covers mistakes.
-fn warp_disable_changes() -> Vec<String> {
-    vec![
+/// Disable: interface off, kill-switch/blocks removed, original
+/// lan->wan forwardings re-enabled, DNS restored from saved state
+/// (or cleared if none was saved).
+fn warp_disable_changes(ctx: &ApplyCtx) -> Vec<String> {
+    let mut c = vec![
         "network.warp.disabled=1".into(),
         "!delsec? firewall.warp_fwd".into(),
         "!delsec? firewall.warp_killswitch".into(),
+        "!delsec? firewall.warp_killswitch6".into(),
         "!delsec? firewall.warp_v6block".into(),
-        "!del dhcp.lan.dhcp_option".into(),
-        "!del dhcp.@dnsmasq[0].noresolv".into(),
-        "!del dhcp.@dnsmasq[0].server".into(),
-    ]
+        "!delsec? firewall.warp_outblock".into(),
+        "!delsec? firewall.warp_outblock_dot".into(),
+    ];
+    for i in 0..ctx.warp_other_zones.len() {
+        c.push(format!("!delsec? firewall.warp_zoneblock{i}"));
+    }
+    for fwd in &ctx.lan_wan_forwardings {
+        c.push(format!("firewall.{fwd}.enabled=1"));
+    }
+    match &ctx.warp_saved_dns {
+        Some(saved) => {
+            c.push("!del dhcp.lan.dhcp_option".into());
+            for v in &saved.dhcp_option {
+                c.push(format!("!addlist dhcp.lan.dhcp_option={v}"));
+            }
+            c.push("!del dhcp.@dnsmasq[0].server".into());
+            for v in &saved.dnsmasq_server {
+                c.push(format!("!addlist dhcp.@dnsmasq[0].server={v}"));
+            }
+            match &saved.noresolv {
+                Some(v) => c.push(format!("dhcp.@dnsmasq[0].noresolv={v}")),
+                None => c.push("!del dhcp.@dnsmasq[0].noresolv".into()),
+            }
+            match &saved.ra_dns {
+                Some(v) => c.push(format!("dhcp.lan.ra_dns={v}")),
+                None => c.push("!del dhcp.lan.ra_dns".into()),
+            }
+            match &saved.dns_service {
+                Some(v) => c.push(format!("dhcp.lan.dns_service={v}")),
+                None => c.push("!del dhcp.lan.dns_service".into()),
+            }
+            c.push("!delsec? dhcp.warp_saved".into());
+        }
+        None => {
+            c.push("!del dhcp.lan.dhcp_option".into());
+            c.push("!del dhcp.@dnsmasq[0].noresolv".into());
+            c.push("!del dhcp.@dnsmasq[0].server".into());
+            c.push("!del dhcp.lan.ra_dns".into());
+            c.push("!del dhcp.lan.dns_service".into());
+        }
+    }
+    c
 }
-/// Handshake necessary condition after enabling WARP: poll
-/// `wg show warp latest-handshakes` for a nonzero timestamp
-/// within OWRT_CTRL_WARP_WAIT_S (default 30). wg missing degrades
-/// to a noted soft pass; no handshake = failure = rollback.
-fn warp_handshake_check() -> (bool, String) {
+/// Handshake necessary condition: a handshake for THIS peer at or
+/// after `since_epoch` (minus small clock slack). Old handshakes
+/// and a missing wg binary fail, never soft-pass (D4). Handshake
+/// alone does not prove the data path; the note says so.
+fn warp_handshake_check(since_epoch: u64, peer_pubkey: Option<&str>)
+    -> (bool, String) {
     let wait_s: u64 = env::var("OWRT_CTRL_WARP_WAIT_S").ok()
-        .and_then(|v| v.parse().ok()).unwrap_or(30);
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(30).clamp(0, 120);
     let wg = env::var("OWRT_CTRL_WG_CMD").unwrap_or_else(|_| "wg".into());
     let start = std::time::Instant::now();
     loop {
         match run_capture_timeout(&wg, &["show", "warp", "latest-handshakes"],
                                   cmd_timeout()) {
             Ok(cap) if cap.success => {
-                let hs = cap.stdout.split_whitespace()
-                    .filter_map(|x| x.parse::<u64>().ok())
-                    .max().unwrap_or(0);
-                if hs > 0 {
-                    return (true, format!("warp handshake ok ({hs})"));
+                for line in cap.stdout.lines() {
+                    let mut it = line.split_whitespace();
+                    let (peer, ts) = (it.next().unwrap_or(""),
+                        it.next().and_then(|x| x.parse::<u64>().ok())
+                            .unwrap_or(0));
+                    let peer_ok = peer_pubkey
+                        .map(|p| p == peer).unwrap_or(true);
+                    if peer_ok && ts > 0 && ts + 5 >= since_epoch {
+                        return (true, format!(
+                            "warp handshake ok ({ts}); data path unverified"));
+                    }
                 }
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return (true, format!(
-                    "warp handshake check degraded ({wg} not installed): unverified"));
+                return (false, format!(
+                    "warp handshake check failed ({wg} not installed)"));
             }
             Err(_) => {}
         }
         if start.elapsed() >= Duration::from_secs(wait_s) {
             return (false, format!(
-                "warp no handshake after {wait_s}s (check endpoint/keys)"));
+                "warp no fresh handshake after {wait_s}s (check endpoint/keys)"));
         }
         thread::sleep(Duration::from_millis(500));
     }
@@ -2222,36 +2929,52 @@ fn warp_json(s: &Settings) -> String {
         .find(|x| x.typ == "interface" && x.name.as_deref() == Some("warp"));
     let peer = secs.iter()
         .find(|x| x.typ == "wireguard_warp" && x.name.as_deref() == Some("warp_peer"));
-    let configured = warp.is_some() && peer.is_some();
-    let enabled = warp.map(|w| w.get("disabled") != Some("1")).unwrap_or(false);
+    let private_present = warp
+        .and_then(|w| w.get("private_key")).map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let peer_ok = peer.map(|p| {
+        p.get("public_key").map(|v| !v.is_empty()).unwrap_or(false)
+            && p.get("endpoint_host").is_some()
+            && p.get("endpoint_port").is_some()
+    }).unwrap_or(false);
+    let configured = warp.is_some() && peer_ok && private_present;
+    let enabled = configured
+        && warp.map(|w| w.get("disabled") == Some("0")).unwrap_or(false);
     let endpoint = peer.and_then(|p| match (p.get("endpoint_host"),
                                             p.get("endpoint_port")) {
         (Some(h), Some(port)) => Some(format!("{h}:{port}")),
         _ => None,
     });
     let addresses = warp.map(|w| w.list("addresses")).unwrap_or_default();
+    let dns = warp.and_then(|w| w.list("dns").first().map(|v| v.to_string()));
     let handshake = {
         let wg = env::var("OWRT_CTRL_WG_CMD").unwrap_or_else(|_| "wg".into());
         run_capture_timeout(&wg, &["show", "warp", "latest-handshakes"],
                             cmd_timeout())
             .ok().filter(|c| c.success)
-            .and_then(|c| c.stdout.split_whitespace()
-                .filter_map(|x| x.parse::<u64>().ok()).max())
+            .and_then(|c| c.stdout.lines()
+                .filter_map(|l| l.split_whitespace().nth(1)
+                    .and_then(|x| x.parse::<u64>().ok()))
+                .max())
             .filter(|h| *h > 0)
     };
+    let age = handshake.map(|h| now_epoch().saturating_sub(h));
     format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"configured\":{},\"enabled\":{},\
              \"private_key_present\":{},\"peer_public_key\":{},\"endpoint\":{},\
-             \"addresses\":{},\"handshake\":{}}}",
-        configured, enabled && configured,
-        warp.map(|w| w.has_secret()).unwrap_or(false),
+             \"addresses\":{},\"dns\":{},\"handshake\":{},\"handshake_age_seconds\":{}}}",
+        configured, enabled,
+        private_present,
         jstr(peer.and_then(|p| p.get("public_key"))),
         jstr(endpoint.as_deref()), jlist(addresses),
-        handshake.map(|h| h.to_string()).unwrap_or_else(|| "null".into()))
+        jstr(dns.as_deref()),
+        handshake.map(|h| h.to_string()).unwrap_or_else(|| "null".into()),
+        age.map(|a| a.to_string()).unwrap_or_else(|| "null".into()))
 }
-/// POST /api/warp/genkey: generate the private key on-router via
-/// `wg genkey`, store it in UCI through the transaction, return
-/// ONLY the public key. Overwriting an existing key needs
-/// confirm=yes (old config is in the transaction snapshot).
+/// POST /api/warp/genkey: generate on-router, store via transaction,
+/// return ONLY the public key. Refused while WARP is enabled (D5:
+/// swapping keys under a live kill switch strands the LAN) and
+/// when the current config cannot be read (D8). Check+write hold
+/// the state lock throughout.
 fn warp_genkey(s: &Settings, body: &str) -> Result<String, String> {
     let fields = parse_form(body)?;
     for (k, _) in &fields {
@@ -2260,11 +2983,19 @@ fn warp_genkey(s: &Settings, body: &str) -> Result<String, String> {
         }
     }
     let confirm = form_get(&fields, "confirm") == Some("yes");
-    let existing = uci_file(s, "network")
-        .and_then(|secs| secs.iter()
-            .find(|x| x.typ == "interface" && x.name.as_deref() == Some("warp"))
-            .and_then(|w| w.get("private_key").map(|v| !v.is_empty())))
+    let _guard = lock_state(s)?;
+    let secs = uci_file(s, "network")
+        .ok_or("network config unreadable; refusing to overwrite warp key")?;
+    let warp = secs.iter()
+        .find(|x| x.typ == "interface" && x.name.as_deref() == Some("warp"));
+    let existing = warp.and_then(|w| w.get("private_key"))
+        .map(|v| !v.is_empty()).unwrap_or(false);
+    let enabled = warp.map(|w| w.get("disabled") == Some("0"))
         .unwrap_or(false);
+    if enabled {
+        return Err("warp is enabled; disable it before generating a new key \
+                    (kill switch would strand the LAN)".into());
+    }
     if existing && !confirm {
         return Err("warp private key already exists; confirm=yes to overwrite \
                     (old config stays in the snapshot)".into());
@@ -2290,8 +3021,11 @@ fn warp_genkey(s: &Settings, body: &str) -> Result<String, String> {
         format!("network.warp.private_key={private_key}"),
         "network.warp.disabled=1".into(),
     ];
-    let p = apply(s, &changes)?;
-    spawn_watchdog(&p.token);
+    let p = apply_locked(s, &changes)?;
+    drop(_guard);
+    if let Err(e) = spawn_watchdog(&p.token) {
+        eprintln!("owrt-ctrl: {e}");
+    }
     let left = uptime_now()
         .map(|n| seconds_left(p.deadline_uptime, n)).unwrap_or(s.timeout_s);
     Ok(format!("{{\"public_key\":\"{}\",\"confirm_within_seconds\":{},\
@@ -2299,6 +3033,7 @@ fn warp_genkey(s: &Settings, body: &str) -> Result<String, String> {
                 confirm to keep\"}}",
         esc(&public_key), left))
 }
+
 /// Static lease group -> named section dhcp.host_<name> (update in
 /// place if it already exists; rollback restores the whole file).
 fn lease_changes(name: &str, mac: &str, ip: &str) -> Result<Vec<String>, String> {
@@ -2311,6 +3046,9 @@ fn lease_changes(name: &str, mac: &str, ip: &str) -> Result<Vec<String>, String>
         format!("{sec}.name={name}"),
         format!("{sec}.mac={mac}"),
         format!("{sec}.ip={ip}"),
+        format!("!del {sec}.duid"),
+        format!("!del {sec}.leasetime"),
+        format!("!del {sec}.hostid"),
     ])
 }
 fn url_decode(s: &str) -> Result<String, String> {
@@ -2341,33 +3079,74 @@ fn url_decode(s: &str) -> Result<String, String> {
 struct ApplyCtx {
     dhcp_start: Option<u32>,
     dhcp_limit: Option<u32>,
+    dhcp_available: bool,
     lan_ip: Option<std::net::Ipv4Addr>,
     lan_mask: Option<std::net::Ipv4Addr>,
+    wan_ip: Option<std::net::Ipv4Addr>,
+    wan_mask: Option<std::net::Ipv4Addr>,
     redirects: Vec<UciSection>,
     firewall_available: bool,
+    hosts: Vec<UciSection>,
     wifi_key_present: bool,
+    /// (device section name, band "2.4"/"5"/None) per wifi-device.
+    wifi_devices: Vec<(Option<String>, Option<String>)>,
+    /// wifi-iface index -> its device option value.
+    wifi_iface_devices: Vec<Option<String>>,
     warp_configured: bool,
+    warp_enabled: bool,
     warp_private_key_present: bool,
-    /// Existing WARP params (pubkey, endpoint, addr4, addr6,
-    /// reserved, mtu) so warp_enabled=1 alone re-enables fully
-    /// (kill switch/DNS re-applied, not just disabled=0).
     warp_existing: Option<(String, String, String,
-                           Option<String>, Option<String>, Option<String>)>,
+                           Option<String>, Option<String>, Option<String>,
+                           Option<String>)>,
+    lan_wan_forwardings: Vec<String>,
+    warp_other_zones: Vec<String>,
+    warp_saved_dns: Option<SavedDns>,
+    current_dns: SavedDns,
 }
 fn apply_ctx(s: &Settings) -> ApplyCtx {
     let mut ctx = ApplyCtx::default();
     if let Some(secs) = uci_file(s, "dhcp") {
+        ctx.dhcp_available = true;
         if let Some(lan) = secs.iter()
             .find(|x| x.typ == "dhcp" && x.name.as_deref() == Some("lan")) {
             ctx.dhcp_start = lan.get("start").and_then(|v| v.parse().ok());
             ctx.dhcp_limit = lan.get("limit").and_then(|v| v.parse().ok());
+            ctx.current_dns.dhcp_option = lan.list("dhcp_option")
+                .iter().map(|v| v.to_string()).collect();
+            ctx.current_dns.ra_dns = lan.get("ra_dns").map(|v| v.to_string());
+            ctx.current_dns.dns_service =
+                lan.get("dns_service").map(|v| v.to_string());
         }
+        if let Some(dnsmasq) = secs.iter().find(|x| x.typ == "dnsmasq") {
+            ctx.current_dns.dnsmasq_server = dnsmasq.list("server")
+                .iter().map(|v| v.to_string()).collect();
+            ctx.current_dns.noresolv =
+                dnsmasq.get("noresolv").map(|v| v.to_string());
+        }
+        if let Some(saved) = secs.iter()
+            .find(|x| x.typ == "owrt_saved" && x.name.as_deref() == Some("warp_saved")) {
+            ctx.warp_saved_dns = Some(SavedDns {
+                dhcp_option: saved.list("dhcp_option")
+                    .iter().map(|v| v.to_string()).collect(),
+                dnsmasq_server: saved.list("server")
+                    .iter().map(|v| v.to_string()).collect(),
+                noresolv: saved.get("noresolv").map(|v| v.to_string()),
+                ra_dns: saved.get("ra_dns").map(|v| v.to_string()),
+                dns_service: saved.get("dns_service").map(|v| v.to_string()),
+            });
+        }
+        ctx.hosts = secs.into_iter().filter(|x| x.typ == "host").collect();
     }
     if let Some(secs) = uci_file(s, "network") {
         if let Some(lan) = secs.iter()
             .find(|x| x.typ == "interface" && x.name.as_deref() == Some("lan")) {
             ctx.lan_ip = lan.get("ipaddr").and_then(|v| v.parse().ok());
             ctx.lan_mask = lan.get("netmask").and_then(|v| v.parse().ok());
+        }
+        if let Some(wan) = secs.iter()
+            .find(|x| x.typ == "interface" && x.name.as_deref() == Some("wan")) {
+            ctx.wan_ip = wan.get("ipaddr").and_then(|v| v.parse().ok());
+            ctx.wan_mask = wan.get("netmask").and_then(|v| v.parse().ok());
         }
         let warp = secs.iter()
             .find(|x| x.typ == "interface" && x.name.as_deref() == Some("warp"));
@@ -2377,6 +3156,8 @@ fn apply_ctx(s: &Settings) -> ApplyCtx {
         ctx.warp_private_key_present = warp
             .and_then(|w| w.get("private_key"))
             .map(|v| !v.is_empty()).unwrap_or(false);
+        ctx.warp_enabled = warp
+            .map(|w| w.get("disabled") == Some("0")).unwrap_or(false);
         ctx.warp_configured = warp.is_some() && peer.is_some()
             && ctx.warp_private_key_present;
         if let (Some(w), Some(pr)) = (warp, peer) {
@@ -2394,12 +3175,29 @@ fn apply_ctx(s: &Settings) -> ApplyCtx {
                     addr6,
                     if reserved.is_empty() { None }
                     else { Some(reserved.join(",")) },
-                    w.get("mtu").map(|v| v.to_string())));
+                    w.get("mtu").map(|v| v.to_string()),
+                    w.list("dns").first().map(|v| v.to_string())));
             }
         }
     }
     if let Some(secs) = uci_file(s, "firewall") {
         ctx.firewall_available = true;
+        for sec in &secs {
+            if sec.typ == "forwarding"
+                && sec.get("src") == Some("lan")
+                && sec.get("dest") == Some("wan") {
+                if let Some(name) = &sec.name {
+                    ctx.lan_wan_forwardings.push(name.clone());
+                }
+            }
+            if sec.typ == "zone" {
+                if let Some(name) = sec.get("name") {
+                    if !matches!(name, "lan" | "wan" | "warp") {
+                        ctx.warp_other_zones.push(name.to_string());
+                    }
+                }
+            }
+        }
         ctx.redirects = secs.into_iter()
             .filter(|x| x.typ == "redirect").collect();
     }
@@ -2407,6 +3205,23 @@ fn apply_ctx(s: &Settings) -> ApplyCtx {
         ctx.wifi_key_present = secs.iter()
             .filter(|x| x.typ == "wifi-iface")
             .any(|x| x.get("key").map(|v| !v.is_empty()).unwrap_or(false));
+        for sec in secs.iter().filter(|x| x.typ == "wifi-device") {
+            let band = match sec.get("channel")
+                .and_then(|v| v.parse::<u32>().ok()) {
+                Some(n) if n <= 14 => Some("2.4".to_string()),
+                Some(_) => Some("5".to_string()),
+                None => sec.get("htmode").and_then(|h| {
+                    if h.contains("80") || h.contains("160") {
+                        Some("5".to_string())
+                    } else { None }
+                }),
+            };
+            ctx.wifi_devices.push((sec.name.clone(), band));
+        }
+        ctx.wifi_iface_devices = secs.iter()
+            .filter(|x| x.typ == "wifi-iface")
+            .map(|x| x.get("device").map(|v| v.to_string()))
+            .collect();
     }
     ctx
 }
@@ -2441,6 +3256,51 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
         return Err(format!("no fields given; allowed: {APPLY_ALLOWED}"));
     }
     let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    const KNOWN_KEYS: &[&str] = &[
+        "hostname", "lan_ip", "lan_netmask", "ssid", "timezone",
+        "ntp_server", "wifi_device", "wifi_channel", "wifi_txpower",
+        "wifi_encryption", "wifi_key", "dhcp_start", "dhcp_limit",
+        "dhcp_leasetime", "wan_proto", "wan_ip", "wan_netmask",
+        "wan_gateway", "wan_dns", "wan_username", "wan_password",
+        "zone_lan_input", "zone_lan_output", "zone_lan_forward",
+        "zone_wan_input", "zone_wan_output", "zone_wan_forward",
+        "lease_name", "lease_mac", "lease_ip",
+        "fwd_name", "fwd_src_dport", "fwd_dest_ip", "fwd_dest_port",
+        "fwd_proto", "fwd_delete",
+        "warp_enabled", "warp_peer_pubkey", "warp_endpoint",
+        "warp_address4", "warp_address6", "warp_reserved", "warp_mtu",
+        "warp_dns", "warp_private_key",
+    ];
+    for (k, _) in &fields {
+        if !KNOWN_KEYS.contains(&k.as_str()) {
+            return Err(format!("unknown key {k:?}; allowed: {APPLY_ALLOWED}"));
+        }
+    }
+    // wifi_device selects radio for wifi fields in same apply (B1).
+    let wifi_dev: usize = match get("wifi_device") {
+        Some(v) => {
+            let n: usize = v.parse()
+                .map_err(|_| "wifi_device must be 0 or 1".to_string())?;
+            if n > 1 { return Err("wifi_device must be 0 or 1".into()); }
+            if !ctx.wifi_devices.is_empty() && n >= ctx.wifi_devices.len() {
+                return Err(format!("wifi_device {n} does not exist"));
+            }
+            n
+        }
+        None => 0,
+    };
+    let wifi_band: Option<String> = ctx.wifi_devices.get(wifi_dev)
+        .and_then(|(_, b)| b.clone());
+    let wifi_iface: usize = {
+        let dev_name = ctx.wifi_devices.get(wifi_dev)
+            .and_then(|(n, _)| n.clone());
+        match dev_name {
+            Some(name) => ctx.wifi_iface_devices.iter()
+                .position(|d| d.as_deref() == Some(name.as_str()))
+                .unwrap_or(wifi_dev),
+            None => wifi_dev,
+        }
+    };
     // Stage 7 groups: all-or-nothing, and WAN mode is exclusive
     // (dhcp proto vs static group vs pppoe group).
     let group = |keys: &[&str]| keys.iter().filter(|k| get(k).is_some()).count();
@@ -2468,6 +3328,7 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
     // toggle alone only with existing config, no config text.
     let warp_params = group(&["warp_peer_pubkey", "warp_endpoint",
                               "warp_address4"]);
+    // Empty optional warp fields = absent (panel sends blanks).
     let warp_any = group(&["warp_peer_pubkey", "warp_endpoint",
         "warp_address4", "warp_address6", "warp_reserved", "warp_mtu",
         "warp_dns", "warp_private_key"]);
@@ -2498,27 +3359,102 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
         return Err("choose one WAN mode: wan_proto=dhcp, static group,                     or pppoe group".into());
     }
     // ---- stage 8 cross-field validation (still pre-transaction) ----
-    if get("dhcp_start").is_some() || get("dhcp_limit").is_some() {
+    // Effective LAN ip/mask after this apply (same-batch values win).
+    let eff_lan_ip: Option<std::net::Ipv4Addr> = match get("lan_ip") {
+        Some(v) => { validate_lan_ip(v)?; v.parse().ok() }
+        None => ctx.lan_ip,
+    };
+    let eff_lan_mask: Option<std::net::Ipv4Addr> = match get("lan_netmask") {
+        Some(v) => Some(validate_netmask(v)?),
+        None => ctx.lan_mask,
+    };
+    if get("lan_ip").is_some() || get("lan_netmask").is_some() {
+        if let (Some(ip), Some(mask)) = (eff_lan_ip, eff_lan_mask) {
+            check_host_in_subnet(ip, mask, "lan_ip")?;
+            if let (Some(wip), Some(wmask)) = (ctx.wan_ip, ctx.wan_mask) {
+                if subnets_overlap(ip, mask, wip, wmask) {
+                    return Err("LAN subnet overlaps WAN subnet".into());
+                }
+            }
+        }
+    }
+    if get("dhcp_start").is_some() || get("dhcp_limit").is_some()
+        || get("lan_netmask").is_some() {
+        if !ctx.dhcp_available && get("dhcp_start").is_none()
+            && get("dhcp_limit").is_none() {
+            // Mask-only change with unreadable dhcp: cannot verify pool.
+            return Err("dhcp config unreadable; refusing netmask change".into());
+        }
         let start: u32 = match get("dhcp_start") {
             Some(v) => v.parse()
                 .map_err(|_| format!("dhcp_start {v:?} invalid"))?,
-            None => ctx.dhcp_start.unwrap_or(100),
+            None => ctx.dhcp_start
+                .ok_or("current dhcp_start unreadable; give dhcp_start")?,
         };
         let limit: u32 = match get("dhcp_limit") {
             Some(v) => v.parse()
                 .map_err(|_| format!("dhcp_limit {v:?} invalid"))?,
-            None => ctx.dhcp_limit.unwrap_or(150),
+            None => ctx.dhcp_limit
+                .ok_or("current dhcp_limit unreadable; give dhcp_limit")?,
         };
-        let mask = match get("lan_netmask") {
-            Some(v) => validate_netmask(v)?,
-            None => ctx.lan_mask
-                .unwrap_or(std::net::Ipv4Addr::new(255, 255, 255, 0)),
-        };
+        let mask = eff_lan_mask
+            .ok_or("LAN netmask unreadable; refusing dhcp pool change")?;
         let ones = u32::from(mask).count_ones();
         let host_max: u64 = (1u64 << (32 - ones)) - 2;
-        if start as u64 + limit as u64 > host_max {
+        if start == 0 || start as u64 + limit as u64 - 1 > host_max {
             return Err(format!(
-                "dhcp pool start {start} + limit {limit} exceeds LAN subnet                  host range (max {host_max}); shrink start or limit"));
+                "dhcp pool start {start} + limit {limit} exceeds LAN subnet                  host range (max offset {host_max}); shrink start or limit"));
+        }
+        // Pool must not contain the router LAN IP offset.
+        if let Some(ip) = eff_lan_ip {
+            let (net, _) = subnet_bounds(ip, mask);
+            let lan_off = (u32::from(ip) - net) as u64;
+            if lan_off >= start as u64
+                && lan_off < start as u64 + limit as u64 {
+                return Err("dhcp pool contains the router LAN IP".into());
+            }
+        }
+    }
+    if static_given == 3 {
+        let wip = validate_ipv4(get("wan_ip").unwrap(), "wan_ip")?;
+        let wmask = validate_netmask(get("wan_netmask").unwrap())?;
+        if let (Some(lip), Some(lmask)) = (eff_lan_ip, eff_lan_mask) {
+            if subnets_overlap(wip, wmask, lip, lmask) {
+                return Err("WAN subnet overlaps LAN subnet".into());
+            }
+        }
+    }
+    if lease_given == 3 {
+        let name = get("lease_name").unwrap();
+        let mac = validate_mac(get("lease_mac").unwrap())?;
+        let ip = validate_ipv4(get("lease_ip").unwrap(), "lease_ip")?;
+        let sec_name = format!("host_{}", name.replace('-', "_"));
+        for h in &ctx.hosts {
+            if h.name.as_deref() == Some(sec_name.as_str()) {
+                if h.get("name").map(|n| n != name).unwrap_or(false) {
+                    return Err(format!(
+                        "lease name {name:?} collides with existing host"));
+                }
+                continue;
+            }
+            if h.get("mac").map(|m| m.to_ascii_lowercase())
+                == Some(mac.clone()) {
+                return Err("lease_mac already used by another static lease".into());
+            }
+            if h.get("ip") == Some(get("lease_ip").unwrap()) {
+                return Err("lease_ip already used by another static lease".into());
+            }
+        }
+        if let (Some(lip), Some(lmask)) = (eff_lan_ip, eff_lan_mask) {
+            let (net, bcast) = subnet_bounds(lip, lmask);
+            let v = u32::from(ip);
+            if v <= net || v >= bcast
+                || (v & u32::from(lmask)) != net {
+                return Err("lease_ip is not in the LAN subnet".into());
+            }
+            if ip == lip {
+                return Err("lease_ip is the router LAN IP".into());
+            }
         }
     }
     if get("wifi_encryption").is_some() && get("wifi_key").is_none()
@@ -2531,14 +3467,40 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
         let sport = validate_port(get("fwd_src_dport").unwrap(),
                                   "fwd_src_dport")?;
         let sec_name = format!("fwd_{}", name.replace('-', "_"));
-        let overlaps = |a: &str, b: &str| a == "tcpudp" || b == "tcpudp" || a == b;
+        let proto_set = |p: &str| -> Vec<String> {
+            match p {
+                "tcpudp" | "all" => vec!["tcp".into(), "udp".into()],
+                other => other.split([' ', ','])
+                    .filter(|x| !x.is_empty()).map(|x| x.to_string()).collect(),
+            }
+        };
+        let new_protos = proto_set(proto);
         for r in &ctx.redirects {
             if r.name.as_deref() == Some(sec_name.as_str())
                 || r.get("name") == Some(name) { continue; }
+            if r.get("enabled") == Some("0") { continue; }
+            if let Some(src) = r.get("src") {
+                if src != "wan" { continue; }
+            }
             let rproto = r.get("proto").unwrap_or("tcpudp");
-            let rport: Option<u16> = r.get("src_dport")
-                .and_then(|v| v.parse().ok());
-            if rport == Some(sport) && overlaps(proto, rproto) {
+            if !proto_set(rproto).iter().any(|p| new_protos.contains(p)) {
+                continue;
+            }
+            // src_dport may be a range "8000-8010" or list.
+            let mut hit = false;
+            if let Some(spec) = r.get("src_dport") {
+                for part in spec.split([' ', ',']) {
+                    if let Some((a, b)) = part.split_once('-') {
+                        if let (Ok(a), Ok(b)) =
+                            (a.parse::<u16>(), b.parse::<u16>()) {
+                            if sport >= a && sport <= b { hit = true; }
+                        }
+                    } else if part.parse::<u16>() == Ok(sport) {
+                        hit = true;
+                    }
+                }
+            }
+            if hit {
                 return Err(format!(
                     "port forward {proto}/{sport} already used by another                      redirect; pick a different external port"));
             }
@@ -2550,6 +3512,10 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
                 != u32::from(lan) & u32::from(mask) {
                 return Err("fwd_dest_ip is not in the LAN subnet".into());
             }
+            if dest == lan {
+                return Err("fwd_dest_ip is the router itself; refusing                             to expose management via WAN".into());
+            }
+            check_host_in_subnet(dest, mask, "fwd_dest_ip")?;
         }
     }
     if let Some(name) = get("fwd_delete") {
@@ -2569,7 +3535,8 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
     let mut changes = Vec::new();
     let mut done: Vec<&str> = Vec::new();
     for (key, value) in &fields {
-        let grp = if key.starts_with("lease_") { Some("lease") }
+        let grp = if matches!(key.as_str(),
+                "lease_name" | "lease_mac" | "lease_ip") { Some("lease") }
             else if matches!(key.as_str(), "wan_ip" | "wan_netmask"
                              | "wan_gateway" | "wan_dns") { Some("static") }
             else if matches!(key.as_str(), "wan_username" | "wan_password") {
@@ -2577,8 +3544,12 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
             else if matches!(key.as_str(), "fwd_name" | "fwd_src_dport"
                              | "fwd_dest_ip" | "fwd_dest_port" | "fwd_proto") {
                 Some("fwd") }
-            else if key.starts_with("warp_") { Some("warp") }
+            else if matches!(key.as_str(), "warp_enabled"
+                | "warp_peer_pubkey" | "warp_endpoint" | "warp_address4"
+                | "warp_address6" | "warp_reserved" | "warp_mtu"
+                | "warp_dns" | "warp_private_key") { Some("warp") }
             else { None };
+        if key == "wifi_device" { continue; }
         if key == "fwd_delete" {
             changes.push(format!("!delsec firewall.fwd_{}",
                                  value.replace('-', "_")));
@@ -2597,14 +3568,18 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
                     "pppoe" => wan_pppoe_changes(get("wan_username").unwrap(),
                         get("wan_password").unwrap())?,
                     "warp" => {
+                        let saved = if ctx.warp_enabled {
+                            None
+                        } else {
+                            Some(ctx.current_dns.clone())
+                        };
                         if get("warp_enabled") == Some("0")
                             && warp_params != 3 {
-                            warp_disable_changes()
+                            warp_disable_changes(ctx)
                         } else if warp_params != 3 {
-                            // Toggle on with existing config.
                             let (pubkey, endpoint, addr4, addr6,
-                                 reserved, mtu) = ctx.warp_existing
-                                .clone().ok_or(
+                                 reserved, mtu, existing_dns) =
+                                ctx.warp_existing.clone().ok_or(
                                     "warp existing parameters unreadable;                                      give the full parameter group")?;
                             warp_enable_changes(&WarpParams {
                                 peer_pubkey: &pubkey,
@@ -2613,25 +3588,35 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
                                 address6: addr6.as_deref(),
                                 reserved: reserved.as_deref(),
                                 mtu: mtu.as_deref(),
-                                dns: get("warp_dns"),
+                                dns: get("warp_dns")
+                                    .filter(|d| !d.trim().is_empty())
+                                    .or(existing_dns.as_deref()),
                                 private_key: None,
+                                lan_wan_forwardings:
+                                    ctx.lan_wan_forwardings.clone(),
+                                other_zones: ctx.warp_other_zones.clone(),
+                                saved_dns: saved,
                             })?
                         } else {
+                            let opt = |k: &str| get(k)
+                                .filter(|v| !v.trim().is_empty());
                             let mut c = warp_enable_changes(&WarpParams {
                                 peer_pubkey: get("warp_peer_pubkey").unwrap(),
                                 endpoint: get("warp_endpoint").unwrap(),
                                 address4: get("warp_address4").unwrap(),
-                                address6: get("warp_address6"),
-                                reserved: get("warp_reserved"),
-                                mtu: get("warp_mtu"),
-                                dns: get("warp_dns"),
-                                private_key: get("warp_private_key"),
+                                address6: opt("warp_address6"),
+                                reserved: opt("warp_reserved"),
+                                mtu: opt("warp_mtu"),
+                                dns: opt("warp_dns"),
+                                private_key: opt("warp_private_key"),
+                                lan_wan_forwardings:
+                                    ctx.lan_wan_forwardings.clone(),
+                                other_zones: ctx.warp_other_zones.clone(),
+                                saved_dns: saved,
                             })?;
                             if get("warp_enabled") == Some("0") {
-                                // Save parameters but stay off: same
-                                // config, then disable in one txn.
                                 c.retain(|x| x != "network.warp.disabled=0");
-                                c.extend(warp_disable_changes());
+                                c.extend(warp_disable_changes(ctx));
                             }
                             c
                         }
@@ -2641,7 +3626,8 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
                         get("fwd_dest_port").unwrap(), get("fwd_proto").unwrap())?,
                 });
             }
-            None => changes.extend(whitelist_changes(key, value)?),
+            None => changes.extend(whitelist_changes_dev(
+                key, value, wifi_dev, wifi_iface, wifi_band.as_deref())?),
         }
     }
     Ok(changes)
@@ -2649,6 +3635,7 @@ fn parse_apply_body_ctx(ctx: &ApplyCtx, body: &str)
 /// Constant-time token comparison (length must match; all bytes
 /// folded, no early exit on mismatch).
 fn token_ok(provided: Option<&str>, expected: &str) -> bool {
+    if expected.trim().is_empty() { return false; }
     let p = match provided { Some(p) => p.trim().as_bytes(), None => return false };
     let e = expected.as_bytes();
     p.len() == e.len()
@@ -2659,6 +3646,9 @@ fn token_ok(provided: Option<&str>, expected: &str) -> bool {
 /// match the Host header exactly (CSRF guard).
 fn origin_ok(origin: Option<&str>, host: Option<&str>) -> bool {
     let o = match origin { Some(o) if !o.is_empty() => o, _ => return true };
+    if !(o.starts_with("http://") || o.starts_with("https://")) {
+        return false;
+    }
     let auth = o.split("://").nth(1).unwrap_or(o)
         .split('/').next().unwrap_or("");
     match host {
@@ -2677,14 +3667,52 @@ fn gen_token() -> io::Result<String> {
 /// 0600 with create_new, and use it. Auth is never off.
 fn resolve_token(s: &Settings) -> Result<String, String> {
     if let Some(t) = &s.token {
-        if !t.trim().is_empty() { return Ok(t.trim().to_string()); }
+        let t = t.trim();
+        if t.len() >= 32 { return Ok(t.to_string()); }
+        if !t.is_empty() {
+            eprintln!("owrt-ctrl: configured token shorter than 32 chars;                        ignoring it and using generated token");
+        }
     }
     ensure_state_dir(s)?;
     let path = s.state_dir.join("token");
+    // Cache with mtime+len invalidation (B4/E4): no per-request
+    // reread, but an external rotation is picked up. If the file
+    // disappears after we have served a token, keep serving the
+    // cached one and log loudly instead of silently rotating and
+    // locking the user out.
+    static CACHE: Mutex<Option<(PathBuf, SystemTime, u64, String)>> =
+        Mutex::new(None);
+    let meta = fs::metadata(&path).ok();
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cp, mt, len, tok)) = &*cache {
+            if *cp == path {
+                match &meta {
+                    Some(m) if m.modified().ok() == Some(*mt)
+                        && m.len() == *len => return Ok(tok.clone()),
+                    None => {
+                        eprintln!("owrt-ctrl: token file disappeared;                                    keeping cached token (restore the file                                    or restart to rotate)");
+                        return Ok(tok.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     if let Ok(existing) = fs::read_to_string(&path) {
         let existing = existing.trim();
-        if existing.len() >= 32 { return Ok(existing.to_string()); }
-        // Implausible/short token file: replace it below.
+        if existing.len() >= 32 {
+            // Repair permissions on an existing token file.
+            let _ = fs::set_permissions(&path,
+                fs::Permissions::from_mode(0o600));
+            let tok = existing.to_string();
+            if let Some(m) = &meta {
+                let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                *cache = Some((path.clone(),
+                    m.modified().unwrap_or(UNIX_EPOCH), m.len(), tok.clone()));
+            }
+            return Ok(tok);
+        }
         let _ = fs::remove_file(&path);
     }
     let token = gen_token().map_err(|e| format!("generate token: {e}"))?;
@@ -2693,15 +3721,34 @@ fn resolve_token(s: &Settings) -> Result<String, String> {
         Ok(mut f) => {
             f.write_all(token.as_bytes()).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
+            drop(f);
+            sync_dir(&s.state_dir)?;
+            if let Ok(m) = fs::metadata(&path) {
+                let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                *cache = Some((path.clone(),
+                    m.modified().unwrap_or(UNIX_EPOCH), m.len(), token.clone()));
+            }
             Ok(token)
         }
-        // Lost a creation race: use the winner's token.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             fs::read_to_string(&path).map(|t| t.trim().to_string())
                 .map_err(|e| e.to_string())
         }
         Err(e) => Err(format!("write token file: {e}")),
     }
+}
+/// Rotate the generated token (panel action). Configured tokens
+/// are managed via UCI and refuse rotation here.
+fn rotate_token(s: &Settings) -> Result<String, String> {
+    if let Some(t) = &s.token {
+        if t.trim().len() >= 32 {
+            return Err("token is configured via UCI; change it there".into());
+        }
+    }
+    let _guard = lock_state(s)?;
+    let token = gen_token().map_err(|e| e.to_string())?;
+    atomic_write(&s.state_dir.join("token"), token.as_bytes(), 0o600)?;
+    Ok(token)
 }
 
 
@@ -2725,6 +3772,24 @@ fn sysupgrade_bin() -> String {
 fn upgrade_marker(s: &Settings) -> PathBuf { s.state_dir.join("upgrade.marker") }
 /// boot_id recorded in the marker: None = no marker file,
 /// Some(None) = legacy marker without boot_id (0.4.0), Some(Some(b)).
+#[allow(dead_code)]
+enum MarkerState { Absent, Legacy, Boot(String), Corrupt(String) }
+fn marker_state(s: &Settings) -> MarkerState {
+    let text = match fs::read_to_string(upgrade_marker(s)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return MarkerState::Absent;
+        }
+        Err(e) => return MarkerState::Corrupt(e.to_string()),
+    };
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("boot_id=") {
+            let v = v.trim();
+            if !v.is_empty() { return MarkerState::Boot(v.to_string()); }
+        }
+    }
+    MarkerState::Legacy
+}
 fn marker_boot_id(s: &Settings) -> Option<Option<String>> {
     let text = fs::read_to_string(upgrade_marker(s)).ok()?;
     for line in text.lines() {
@@ -2754,7 +3819,7 @@ fn clear_stale_marker(s: &Settings) -> Result<bool, String> {
             if marked == current { return Ok(false); }
             fs::remove_file(upgrade_marker(s))
                 .map_err(|e| format!("remove stale upgrade marker: {e}"))?;
-            if let Ok(d) = fs::File::open(&s.state_dir) { let _ = d.sync_all(); }
+            sync_dir(&s.state_dir)?;
             eprintln!("owrt-ctrl: cleared upgrade marker from previous boot ({marked} != {current})");
             Ok(true)
         }
@@ -2780,9 +3845,15 @@ fn prune_backups(s: &Settings, keep: usize, protect: Option<&Path>) {
     for (_, old) in &files {
         if excess == 0 { break; }
         if protect.map(|p| p == old.as_path()).unwrap_or(false) { continue; }
-        if fs::remove_file(old).is_ok() {
-            eprintln!("owrt-ctrl: pruned old config backup {}", old.display());
-            excess -= 1;
+        match fs::remove_file(old) {
+            Ok(()) => {
+                eprintln!("owrt-ctrl: pruned old config backup {}", old.display());
+                excess -= 1;
+            }
+            Err(e) => {
+                eprintln!("owrt-ctrl: prune backup {}: {e}", old.display());
+                break;
+            }
         }
     }
 }
@@ -2822,7 +3893,7 @@ fn valid_sha256_hex(v: &str) -> bool {
 /// (the computed digest is still reported).
 fn upgrade_check(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeInfo, String> {
     let image = upgrade_image();
-    let meta = fs::metadata(&image)
+    let meta = fs::symlink_metadata(&image)
         .map_err(|e| format!("upgrade image {} not readable: {e}", image.display()))?;
     if !meta.is_file() {
         return Err(format!("upgrade image {} is not a regular file", image.display()));
@@ -2846,6 +3917,11 @@ fn upgrade_check(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeInfo
         return Err(format!("board mismatch: device is {board:?}, image target {expected_board:?}"));
     }
     let digest = sha256_file(&image)?;
+    if let Some(v) = expected_sha {
+        if v.trim().is_empty() {
+            return Err("sha256 must not be empty".into());
+        }
+    }
     let expected = expected_sha.map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .or_else(|| env::var("OWRT_CTRL_UPGRADE_SHA256").ok()
@@ -2861,39 +3937,77 @@ fn upgrade_check(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeInfo
     // Official dry test: validates image metadata/compatibility
     // without flashing. Timeout-bounded like every external command.
     let img = image.display().to_string();
-    run_cmd(&sysupgrade_bin(), &["-T", &img])
+    run_cmd_timeout(&sysupgrade_bin(), &["-T", &img], long_cmd_timeout())
         .map_err(|e| format!("sysupgrade -T rejected the image: {e}"))?;
     Ok(UpgradeInfo { image, size, board, sha256: digest,
-        pending: read_pending(s).is_some(), marker: upgrade_marker(s).exists() })
+        pending: read_pending(s).is_some(),
+        marker: !matches!(marker_state(s), MarkerState::Absent) })
 }
 
 fn upgrade(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeStarted, String> {
     let _guard = lock_state(s)?;
-    // Previous-boot marker auto-clears; same-boot/legacy stays and
-    // refuses below; unreadable boot_id refuses outright.
     clear_stale_marker(s)?;
     let boot = boot_id().ok_or("boot_id unreadable; refusing to upgrade")?;
-    if read_pending(s).is_some() {
+    if read_pending_strict(s)?.is_some() {
         return Err("a config transaction is pending; confirm or rollback before upgrading".into());
     }
-    if upgrade_marker(s).exists() {
-        return Err("upgrade marker exists for this boot (or legacy marker without boot_id); an upgrade was already started (remove /etc/owrt-ctrl/upgrade.marker only if it did not happen)".into());
+    if !matches!(marker_state(s), MarkerState::Absent) {
+        return Err("upgrade marker exists for this boot (or legacy/corrupt marker); an upgrade was already started (remove /etc/owrt-ctrl/upgrade.marker only if it did not happen)".into());
+    }
+    // sha256 is mandatory for an actual upgrade (G1): the check
+    // endpoint reports the digest so the user can confirm it.
+    let has_sha = expected_sha.map(|v| !v.trim().is_empty()).unwrap_or(false)
+        || env::var("OWRT_CTRL_UPGRADE_SHA256")
+            .map(|v| !v.trim().is_empty()).unwrap_or(false);
+    if !has_sha {
+        return Err("sha256 is required to upgrade; run check first and                     confirm the digest".into());
     }
     let info = upgrade_check(s, expected_sha)?;
-    let snap = snapshot(s, "pre-upgrade")?;
+    // Copy into the private state dir and upgrade from the copy:
+    // /tmp is world-writable, the checked file could be swapped
+    // between check and spawn (TOCTOU, G1).
     ensure_state_dir(s)?;
-    let backup = s.state_dir.join(format!("backup-{}.tar.gz", now_epoch()));
+    let private_image = s.state_dir.join("upgrade.bin");
+    {
+        let data = fs::read(&info.image)
+            .map_err(|e| format!("read upgrade image: {e}"))?;
+        atomic_write(&private_image, &data, 0o600)?;
+    }
+    let copy_sha = sha256_file(&private_image)?;
+    if copy_sha != info.sha256 {
+        let _ = fs::remove_file(&private_image);
+        return Err("upgrade image changed during copy; aborted".into());
+    }
+    let snap = snapshot(s, "pre-upgrade")?;
+    // Unique backup name even within the same second (G3).
+    let backups = ensure_backups_dir(s)?;
+    let mut epoch = now_epoch();
+    let backup = loop {
+        let b = backups.join(format!("backup-{epoch}.tar.gz"));
+        if !b.exists() { break b; }
+        epoch += 1;
+    };
     let backup_arg = backup.display().to_string();
-    run_cmd(&sysupgrade_bin(), &["-b", &backup_arg])
+    run_cmd_timeout(&sysupgrade_bin(), &["-b", &backup_arg], long_cmd_timeout())
         .map_err(|e| format!("config backup (sysupgrade -b) failed, upgrade aborted: {e}"))?;
     match fs::metadata(&backup) {
-        Ok(m) if m.is_file() && m.len() > 0 => {}
+        Ok(m) if m.is_file() && m.len() > 0 => {
+            let _ = fs::set_permissions(&backup,
+                fs::Permissions::from_mode(0o600));
+        }
         _ => return Err("config backup missing/empty, upgrade aborted".into()),
     }
-    prune_backups(s, 3, Some(&backup));
     let marker_body = format!(
-        "image={}\nsize={}\nboard={}\nsha256={}\nsnapshot={}\nbackup={}\nepoch={}\nboot_id={}\n",
-        info.image.display(), info.size, info.board, info.sha256,
+        "image={}
+size={}
+board={}
+sha256={}
+snapshot={}
+backup={}
+epoch={}
+boot_id={}
+",
+        private_image.display(), info.size, info.board, info.sha256,
         snap.display(), backup.display(), now_epoch(), boot);
     {
         let mut f = fs::OpenOptions::new().write(true).create_new(true)
@@ -2902,16 +4016,46 @@ fn upgrade(s: &Settings, expected_sha: Option<&str>) -> Result<UpgradeStarted, S
         f.write_all(marker_body.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
-    // Detached spawn: sysupgrade stops services and reboots; this
-    // process must not wait on it. Marker blocks a second upgrade
-    // this boot; after the reboot, boot-recover/upgrade auto-clears
-    // it via boot_id mismatch. Spawn failure keeps the marker, so a
-    // same-boot retry is refused (manual clear only if sure).
-    let img = info.image.display().to_string();
-    Command::new(sysupgrade_bin()).arg(&img)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+    sync_dir(&s.state_dir)?;
+    // Spawn with output to a log; briefly wait to catch immediate
+    // failure (G2) instead of reporting a dead upgrade as started.
+    let log_path = s.state_dir.join("upgrade.log");
+    let log = fs::OpenOptions::new().create(true).write(true).truncate(true)
+        .mode(0o600).open(&log_path).ok();
+    let (out, err) = match log {
+        Some(f) => {
+            let f2 = f.try_clone().ok();
+            (Stdio::from(f), f2.map(Stdio::from).unwrap_or_else(Stdio::null))
+        }
+        None => (Stdio::null(), Stdio::null()),
+    };
+    let img = private_image.display().to_string();
+    let mut child = Command::new(sysupgrade_bin()).arg(&img)
+        .stdin(Stdio::null()).stdout(out).stderr(err)
         .spawn()
         .map_err(|e| format!("spawn sysupgrade failed (marker kept): {e}"))?;
+    let wait_ms: u64 = env::var("OWRT_CTRL_UPGRADE_SPAWN_WAIT_MS").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(3000).clamp(0, 30000);
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                // Exited already: real sysupgrade reboots, so an
+                // early exit is a failure. Clear marker for retry.
+                let _ = fs::remove_file(upgrade_marker(s));
+                let _ = sync_dir(&s.state_dir);
+                return Err(format!(
+                    "sysupgrade exited immediately ({st}); see upgrade.log"));
+            }
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_millis(wait_ms) { break; }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("wait sysupgrade: {e}")),
+        }
+    }
+    prune_backup_dir(s, 5,
+        backup.file_name().map(|n| n.to_string_lossy()).as_deref());
     Ok(UpgradeStarted { info, snapshot: snap, backup })
 }
 
@@ -3027,7 +4171,12 @@ fn init_dir() -> PathBuf {
 }
 fn service_proc_name(name: &str) -> &str {
     // init script name -> /proc comm name where they differ.
-    match name { "network" => "netifd", other => other }
+    match name {
+        "network" => "netifd",
+        "cron" => "crond",
+        "sysntpd" => "ntpd",
+        other => other,
+    }
 }
 fn service_enabled(name: &str) -> bool {
     let rc = env::var("OWRT_CTRL_RC_DIR")
@@ -3069,11 +4218,10 @@ fn parse_cron(text: &str) -> Vec<(String, String)> {
             out.push((sched, redact_log_line(cmd)));
             continue;
         }
-        let parts: Vec<&str> = t.splitn(6, char::is_whitespace)
-            .filter(|p| !p.is_empty()).collect();
-        if parts.len() == 6 {
+        let parts: Vec<&str> = t.split_whitespace().collect();
+        if parts.len() >= 6 {
             out.push((parts[..5].join(" "),
-                      redact_log_line(parts[5].trim())));
+                      redact_log_line(&parts[5..].join(" "))));
         } else {
             out.push((String::new(), redact_log_line(t)));
         }
@@ -3120,8 +4268,8 @@ fn list_backups(s: &Settings) -> Vec<(String, u64, u64)> {
         Ok(rd) => rd.flatten().filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             if !backup_name_ok(&name) { return None; }
-            let m = e.metadata().ok()?;
-            if !m.is_file() { return None; }
+            let m = fs::symlink_metadata(e.path()).ok()?;
+            if !m.file_type().is_file() { return None; }
             let mtime = m.modified().ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs()).unwrap_or(0);
@@ -3146,9 +4294,15 @@ fn prune_backup_dir(s: &Settings, keep: usize, protect: Option<&str>) {
     for (name, _, _) in &files {
         if excess == 0 { break; }
         if protect == Some(name.as_str()) { continue; }
-        if fs::remove_file(backups_dir(s).join(name)).is_ok() {
-            eprintln!("owrt-ctrl: pruned old config backup {name}");
-            excess -= 1;
+        match fs::remove_file(backups_dir(s).join(name)) {
+            Ok(()) => {
+                eprintln!("owrt-ctrl: pruned old config backup {name}");
+                excess -= 1;
+            }
+            Err(e) => {
+                eprintln!("owrt-ctrl: prune backup {name}: {e}");
+                break;
+            }
         }
     }
 }
@@ -3166,74 +4320,176 @@ fn parse_form(body: &str) -> Result<Vec<(String, String)>, String> {
     }
     Ok(fields)
 }
+fn form_reject_unknown(fields: &[(String, String)], allowed: &[&str])
+    -> Result<(), String> {
+    for (k, _) in fields {
+        if !allowed.contains(&k.as_str()) {
+            return Err(format!("unknown key {k:?}"));
+        }
+    }
+    Ok(())
+}
 fn form_get<'a>(fields: &'a [(String, String)], key: &str)
     -> Option<&'a str> {
     fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
-/// POST /api/service: whitelist init.d control. owrt-ctrl cannot
-/// stop/disable itself (self-lock), network cannot stop (locks the
-/// management plane; restart only). Not a config transaction --
-/// no UCI change, no auto-recovery; the panel warns accordingly.
+/// POST /api/service: whitelist init.d control with self-lock
+/// guards. Critical services cannot be disabled at all; stopping
+/// one auto-recovers after OWRT_CTRL_SERVICE_RECOVER_S (default
+/// 120s) unless confirm_stop is posted (F1/A2).
 fn service_action(s: &Settings, body: &str) -> Result<String, String> {
     let fields = parse_form(body)?;
+    form_reject_unknown(&fields, &["service", "action"])?;
     let name = form_get(&fields, "service")
-        .ok_or("service field required")?;
+        .ok_or("service field required")?.to_string();
     let action = form_get(&fields, "action")
-        .ok_or("action field required")?;
-    if !SERVICE_WHITELIST.contains(&name) {
+        .ok_or("action field required")?.to_string();
+    if !SERVICE_WHITELIST.contains(&name.as_str()) {
         return Err(format!("service {name:?} not in whitelist"));
     }
-    if !matches!(action, "start" | "stop" | "restart" | "enable" | "disable") {
-        return Err("action must be start, stop, restart, enable or disable".into());
+    if !matches!(action.as_str(),
+        "start" | "stop" | "restart" | "enable" | "disable" | "confirm_stop") {
+        return Err("action must be start, stop, restart, enable, disable \
+                    or confirm_stop".into());
     }
-    if name == "owrt-ctrl" && matches!(action, "stop" | "disable") {
-        return Err("refusing to stop/disable owrt-ctrl itself (self-lock)".into());
+    const CRITICAL: &[&str] = &["network", "dropbear", "owrt-ctrl",
+                                "firewall", "dnsmasq"];
+    if action == "disable" && CRITICAL.contains(&name.as_str()) {
+        return Err(format!(
+            "refusing to disable {name} (would lose management after reboot)"));
+    }
+    if name == "owrt-ctrl" && action == "stop" {
+        return Err("refusing to stop owrt-ctrl itself (self-lock)".into());
     }
     if name == "network" && action == "stop" {
         return Err("refusing to stop network (locks management plane); use restart".into());
     }
+    let stop_marker = s.state_dir.join(format!("service-stop-{name}"));
+    if action == "confirm_stop" {
+        let _guard = lock_state(s)?;
+        let _ = fs::remove_file(&stop_marker);
+        return Ok(format!(
+            "{{\"service\":\"{}\",\"action\":\"confirm_stop\",\"done\":true}}",
+            esc(&name)));
+    }
     let _guard = lock_state(s)?;
-    let script = init_dir().join(name);
-    let script = script.display().to_string();
-    run_cmd_timeout(&script, &[action], Duration::from_secs(30))
+    if read_pending_strict(s)?.is_some()
+        && matches!(name.as_str(), "network" | "firewall")
+        && matches!(action.as_str(), "stop" | "restart") {
+        return Err("config transaction pending; service action refused".into());
+    }
+    let script = init_dir().join(&name);
+    if !script.exists() {
+        return Err(format!("service {name} init script not found"));
+    }
+    let script_s = script.display().to_string();
+    // owrt-ctrl restart would kill this process before the HTTP
+    // response; delay it detached (F2).
+    if name == "owrt-ctrl" && action == "restart" {
+        let script2 = script_s.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            let _ = run_cmd_timeout(&script2, &["restart"],
+                Duration::from_secs(30));
+        });
+        return Ok(format!(
+            "{{\"service\":\"owrt-ctrl\",\"action\":\"restart\",\"done\":true,\
+             \"note\":\"restarting in 2s\"}}"));
+    }
+    run_cmd_timeout(&script_s, &[action.as_str()], Duration::from_secs(30))
         .map_err(|e| format!("service {name} {action} failed: {e}"))?;
     eprintln!("owrt-ctrl: service {name} {action} via panel/CLI");
-    Ok(format!("{{\"service\":\"{}\",\"action\":\"{}\",\"done\":true}}",
-               esc(name), esc(action)))
+    let mut note = String::new();
+    if action == "stop" && CRITICAL.contains(&name.as_str()) {
+        // Auto-recovery unless confirm_stop arrives in time.
+        let recover_s: u64 = env::var("OWRT_CTRL_SERVICE_RECOVER_S").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(120).clamp(1, 3600);
+        let token = random_hex(8);
+        atomic_write(&stop_marker, token.as_bytes(), 0o600)?;
+        let marker2 = stop_marker.clone();
+        let script2 = script_s.clone();
+        let name2 = name.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(recover_s));
+            let still = fs::read_to_string(&marker2)
+                .map(|t| t.trim() == token).unwrap_or(false);
+            if still {
+                eprintln!("owrt-ctrl: auto-recovering stopped service {name2}");
+                let _ = run_cmd_timeout(&script2, &["start"],
+                    Duration::from_secs(30));
+                let _ = fs::remove_file(&marker2);
+            }
+        });
+        note = format!(",\"auto_recover_seconds\":{recover_s}");
+    }
+    if matches!(action.as_str(), "start" | "restart") {
+        let _ = fs::remove_file(&stop_marker);
+    }
+    Ok(format!("{{\"service\":\"{}\",\"action\":\"{}\",\"done\":true{note}}}",
+               esc(&name), esc(&action)))
 }
-/// POST /api/reboot: explicit confirm, no pending transaction.
-/// Response goes out first; reboot runs detached after a delay.
+/// POST /api/reboot: explicit confirm, no pending, no upgrade
+/// marker. A reboot-pending marker blocks new write transactions
+/// during the delay window (F9).
 fn reboot_action(s: &Settings, body: &str) -> Result<String, String> {
     let fields = parse_form(body)?;
+    form_reject_unknown(&fields, &["confirm"])?;
     if form_get(&fields, "confirm") != Some("yes") {
         return Err("reboot needs confirm=yes".into());
     }
     let _guard = lock_state(s)?;
-    if read_pending(s).is_some() {
+    if read_pending_strict(s)?.is_some() {
         return Err("a config transaction is pending; confirm or rollback before reboot".into());
     }
+    if !matches!(marker_state(s), MarkerState::Absent) {
+        return Err("upgrade marker present; refusing reboot".into());
+    }
     let delay: u64 = env::var("OWRT_CTRL_REBOOT_DELAY_S").ok()
-        .and_then(|v| v.parse().ok()).unwrap_or(2);
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(2).clamp(0, 60);
     let cmd = env::var("OWRT_CTRL_REBOOT_CMD")
         .unwrap_or_else(|_| "reboot".into());
+    // Marker checked by apply via pending-like guard file; removed
+    // if the reboot command fails to run.
+    let marker = s.state_dir.join("reboot.pending");
+    atomic_write(&marker, b"1", 0o600)?;
     thread::spawn(move || {
         thread::sleep(Duration::from_secs(delay));
         let parts: Vec<&str> = cmd.split_whitespace().collect();
-        if !parts.is_empty() {
-            let _ = run_cmd(parts[0], &parts[1..]);
+        let ok = !parts.is_empty()
+            && run_cmd(parts[0], &parts[1..]).is_ok();
+        if !ok {
+            eprintln!("owrt-ctrl: reboot command failed");
+            let _ = fs::remove_file(&marker);
         }
     });
     Ok(format!("{{\"rebooting\":true,\"delay_seconds\":{delay}}}"))
 }
-/// POST /api/backup: sysupgrade -b into state_dir/backups, keep 5.
-/// The archive contains wifi/PPPoE passwords; download is a
-/// separate token-gated, filename-whitelisted endpoint.
-fn backup_create(s: &Settings) -> Result<String, String> {
-    let _guard = lock_state(s)?;
+fn ensure_backups_dir(s: &Settings) -> Result<PathBuf, String> {
     ensure_state_dir(s)?;
     let dir = backups_dir(s);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod backups 0700: {e}"))?;
+    Ok(dir)
+}
+/// POST /api/backup: sysupgrade -b into state_dir/backups (0700,
+/// file 0600), keep 5. Refused while pending (F6). The archive
+/// contains credentials; panel warns, download needs a one-time
+/// token (A3). Encryption is not available std-only: residual.
+fn backup_create(s: &Settings) -> Result<String, String> {
+    let _guard = lock_state(s)?;
+    if read_pending_strict(s)?.is_some() {
+        return Err("config transaction pending; confirm or rollback \
+                    before backup".into());
+    }
+    let dir = ensure_backups_dir(s)?;
+    // Rough space guard: need at least 2 MiB free on overlay.
+    if let Some((_, _, avail_kb, _)) = disk_stats() {
+        if avail_kb < 2048 {
+            return Err("not enough free space for backup".into());
+        }
+    }
     let mut epoch = now_epoch();
     let (name, path) = loop {
         let name = format!("backup-{epoch}.tar.gz");
@@ -3242,39 +4498,158 @@ fn backup_create(s: &Settings) -> Result<String, String> {
         epoch += 1;
     };
     let arg = path.display().to_string();
-    run_cmd(&sysupgrade_bin(), &["-b", &arg])
-        .map_err(|e| format!("config backup (sysupgrade -b) failed: {e}"))?;
+    let r = run_cmd_timeout(&sysupgrade_bin(), &["-b", &arg],
+        long_cmd_timeout())
+        .map_err(|e| format!("config backup (sysupgrade -b) failed: {e}"));
+    if let Err(e) = r {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
     let size = match fs::metadata(&path) {
         Ok(m) if m.is_file() && m.len() > 0 => m.len(),
-        _ => return Err("config backup missing/empty".into()),
+        _ => {
+            let _ = fs::remove_file(&path);
+            return Err("config backup missing/empty".into());
+        }
     };
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod backup 0600: {e}"))?;
     prune_backup_dir(s, 5, Some(&name));
-    Ok(format!("{{\"name\":\"{}\",\"size\":{size}}}", esc(&name)))
+    Ok(format!("{{\"name\":\"{}\",\"size\":{size},\
+                \"warning\":\"backup contains wifi/PPPoE/WARP credentials; \
+                store safely, not encrypted\"}}", esc(&name)))
 }
+const BACKUP_MAX_BYTES: u64 = 32 * 1024 * 1024;
 fn backup_download(s: &Settings, name: &str)
     -> Result<(String, Vec<u8>), String> {
     if !backup_name_ok(name) {
         return Err("invalid backup name".into());
     }
     let path = backups_dir(s).join(name);
+    let md = fs::symlink_metadata(&path)
+        .map_err(|_| format!("backup {name:?} not found"))?;
+    if !md.file_type().is_file() {
+        return Err(format!("backup {name:?} not a regular file"));
+    }
+    if md.len() > BACKUP_MAX_BYTES {
+        return Err("backup too large to download".into());
+    }
     let bytes = fs::read(&path)
         .map_err(|_| format!("backup {name:?} not found"))?;
     Ok((name.to_string(), bytes))
 }
-/// Restore archive entries must be relative, contain no `..`
-/// component, and include etc/config/ payload. Anything else is
-/// refused before sysupgrade -r ever sees the file.
+/// One-time download tokens (A3): 5-minute expiry, single use,
+/// bound to one backup name. Stored hashed-by-name file in state
+/// dir; the long-lived panel token never appears in a URL.
+fn issue_download_token(s: &Settings, name: &str) -> Result<String, String> {
+    if !backup_name_ok(name) {
+        return Err("invalid backup name".into());
+    }
+    let _guard = lock_state(s)?;
+    ensure_state_dir(s)?;
+    let token = random_hex(16);
+    let expiry = now_epoch() + 300;
+    atomic_write(&s.state_dir.join("download.token"),
+        format!("{name}
+{expiry}
+{token}
+").as_bytes(), 0o600)?;
+    Ok(token)
+}
+fn consume_download_token(s: &Settings, name: &str, token: &str)
+    -> Result<(), String> {
+    let _guard = lock_state(s)?;
+    let path = s.state_dir.join("download.token");
+    let text = fs::read_to_string(&path)
+        .map_err(|_| "download token invalid or expired".to_string())?;
+    // Single use: consume before checking, so reuse always fails.
+    let _ = fs::remove_file(&path);
+    let mut it = text.lines();
+    let (saved_name, expiry, saved_token) =
+        (it.next().unwrap_or(""), it.next().unwrap_or(""),
+         it.next().unwrap_or(""));
+    let expiry: u64 = expiry.parse().unwrap_or(0);
+    if saved_name != name || !token_ok(Some(token), saved_token)
+        || now_epoch() > expiry {
+        return Err("download token invalid or expired".into());
+    }
+    Ok(())
+}
+/// Validate a verbose tar listing (`tar -tvzf`): only regular
+/// files/directories, relative paths, no `..`, path whitelist,
+/// entry count and total size limits, must contain etc/config/.
+/// Symlink/hardlink/device/FIFO/setuid entries are refused (F4).
+#[allow(dead_code)]
 fn validate_tar_entries(listing: &str) -> Result<(), String> {
+    validate_tar_listing(listing, false)
+}
+fn validate_tar_listing(listing: &str, verbose: bool) -> Result<(), String> {
     let mut has_config = false;
+    let mut count = 0usize;
+    let mut total: u64 = 0;
+    let mut seen: Vec<String> = Vec::new();
     for line in listing.lines() {
-        let entry = line.trim();
-        if entry.is_empty() { continue; }
+        let line = line.trim_end();
+        if line.trim().is_empty() { continue; }
+        count += 1;
+        if count > 4096 {
+            return Err("restore archive has too many entries".into());
+        }
+        let (entry, size) = if verbose {
+            // -rw-r--r-- owner/group size date time name [-> target]
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 6 {
+                return Err(format!("unparseable tar entry {line:?}"));
+            }
+            let mode = f[0];
+            let kind = mode.chars().next().unwrap_or('?');
+            if kind != '-' && kind != 'd' {
+                return Err(format!(
+                    "restore archive has non-regular entry {line:?}"));
+            }
+            if mode.contains('s') || mode.contains('S')
+                || mode.contains('t') || mode.contains('T') {
+                return Err("restore archive has setuid/sticky entry".into());
+            }
+            if line.contains(" -> ") || line.contains(" link to ") {
+                return Err("restore archive has link entry".into());
+            }
+            let size: u64 = f[2].parse().unwrap_or(0);
+            // Name is everything after the time field; busybox and
+            // GNU tar both put date+time before the name.
+            let name = f[5..].join(" ");
+            (name, size)
+        } else {
+            (line.trim().to_string(), 0)
+        };
+        total = total.saturating_add(size);
+        if total > 64 * 1024 * 1024 {
+            return Err("restore archive uncompressed size too large".into());
+        }
         if entry.starts_with('/') {
             return Err(format!("restore archive has absolute path {entry:?}"));
         }
-        let norm = entry.strip_prefix("./").unwrap_or(entry);
+        let norm = entry.strip_prefix("./").unwrap_or(&entry).to_string();
         if norm.split('/').any(|c| c == "..") {
             return Err(format!("restore archive has .. entry {entry:?}"));
+        }
+        if seen.contains(&norm) {
+            return Err(format!("restore archive duplicates {norm:?}"));
+        }
+        seen.push(norm.clone());
+        // Path whitelist: config + known sysupgrade keep areas.
+        let allowed = norm == "etc" || norm == "etc/"
+            || norm.starts_with("etc/config/")
+            || norm.starts_with("etc/owrt-ctrl/")
+            || norm.starts_with("etc/dropbear/")
+            || norm.starts_with("etc/crontabs/")
+            || matches!(norm.as_str(),
+                "etc/shadow" | "etc/passwd" | "etc/group"
+                | "etc/sysupgrade.conf" | "etc/rc.local"
+                | "etc/hosts" | "etc/TZ");
+        if !allowed {
+            return Err(format!(
+                "restore archive entry {norm:?} not in whitelist"));
         }
         if norm.starts_with("etc/config/") && norm.len() > "etc/config/".len() {
             has_config = true;
@@ -3285,113 +4660,184 @@ fn validate_tar_entries(listing: &str) -> Result<(), String> {
     }
     Ok(())
 }
-/// POST /api/restore: highest-risk system action. Validates the
-/// archive, snapshots current config first (manual rollback point
-/// via rollback-latest), refuses while pending, then sysupgrade -r
-/// + reload. No 60s confirm: full-replace semantics differ.
+/// POST /api/restore: transactional (A1/F3). Snapshot first, write
+/// pending intent, sysupgrade -r (long timeout), reload, health
+/// probe; any failure auto-restores the snapshot. Success enters
+/// the confirm window: unconfirmed restore auto-rolls-back via
+/// watchdog (LAN IP may have changed; reconnect at the new
+/// address to confirm, or wait for timeout rollback).
 fn restore_backup(s: &Settings, body: &str) -> Result<String, String> {
     let fields = parse_form(body)?;
-    let name = form_get(&fields, "name").ok_or("name field required")?;
+    form_reject_unknown(&fields, &["name", "confirm"])?;
+    let name = form_get(&fields, "name").ok_or("name field required")?
+        .to_string();
     if form_get(&fields, "confirm") != Some("yes") {
         return Err("restore needs confirm=yes".into());
     }
-    if !backup_name_ok(name) {
+    if !backup_name_ok(&name) {
         return Err("invalid backup name".into());
     }
     let _guard = lock_state(s)?;
-    if read_pending(s).is_some() {
+    if read_pending_strict(s)?.is_some() {
         return Err("a config transaction is pending; confirm or rollback before restore".into());
     }
-    let path = backups_dir(s).join(name);
-    if !path.is_file() {
-        return Err(format!("backup {name:?} not found"));
+    let path = backups_dir(s).join(&name);
+    let md = fs::symlink_metadata(&path)
+        .map_err(|_| format!("backup {name:?} not found"))?;
+    if !md.file_type().is_file() || md.len() > BACKUP_MAX_BYTES {
+        return Err(format!("backup {name:?} not a regular file/too large"));
     }
     let tar = env::var("OWRT_CTRL_TAR").unwrap_or_else(|_| "tar".into());
     let arg = path.display().to_string();
-    let cap = run_capture_timeout(&tar, &["-tzf", &arg],
-                                  Duration::from_secs(30))
+    let cap = run_capture_timeout(&tar, &["-tvzf", &arg],
+                                  long_cmd_timeout())
         .map_err(|e| format!("list restore archive failed: {e}"))?;
     if !cap.success {
         return Err(format!("restore archive unreadable: {}",
                            cap.stderr.trim()));
     }
-    validate_tar_entries(&cap.stdout)?;
+    validate_tar_listing(&cap.stdout, true)?;
+    let now = uptime_now().ok_or("uptime unreadable; refusing restore")?;
+    let boot = boot_id().ok_or("boot_id unreadable; refusing restore")?;
     let snap = snapshot(s, "pre-restore")?;
-    run_cmd(&sysupgrade_bin(), &["-r", &arg])
-        .map_err(|e| format!("restore (sysupgrade -r) failed: {e}"))?;
-    reload_services(s)?;
-    Ok(format!("{{\"restored\":\"{}\",\"snapshot\":\"{}\"}}",
-               esc(name), esc(&snap.display().to_string())))
+    let mut pending = Pending {
+        snapshot: snap.clone(),
+        deadline_uptime: now + s.timeout_s as f64 + APPLY_GRACE_S,
+        boot_id: boot,
+        legacy: false,
+        touched: s.configs.clone(),
+        token: random_hex(16),
+    };
+    write_pending(s, &pending)?;
+    let do_restore = (|| -> Result<(), String> {
+        run_cmd_timeout(&sysupgrade_bin(), &["-r", &arg],
+            long_cmd_timeout())
+            .map_err(|e| format!("restore (sysupgrade -r) failed: {e}"))?;
+        reload_services(s)?;
+        let (ok, why) = health_ok();
+        if !ok {
+            return Err(format!("health probe failed after restore ({why})"));
+        }
+        Ok(())
+    })();
+    if let Err(e) = do_restore {
+        return Err(apply_fail(s, e));
+    }
+    match uptime_now() {
+        Some(now) => {
+            pending.deadline_uptime = now + s.timeout_s as f64;
+            if let Err(e) = write_pending(s, &pending) {
+                return Err(apply_fail(s,
+                    format!("refresh confirm window failed ({e})")));
+            }
+        }
+        None => return Err(apply_fail(s,
+            "uptime unreadable after restore".into())),
+    }
+    drop(_guard);
+    if let Err(e) = spawn_watchdog(&pending.token) {
+        eprintln!("owrt-ctrl: {e}");
+    }
+    Ok(format!("{{\"restored\":\"{}\",\"snapshot\":\"{}\",\
+                \"confirm_within_seconds\":{},\
+                \"note\":\"confirm to keep; unconfirmed restore \
+                auto-rolls-back (reconnect at new LAN address if \
+                it changed)\"}}",
+               esc(&name), esc(&snap.display().to_string()), s.timeout_s))
 }
-/// POST /api/cron: preset daily-reboot toggle only. Arbitrary
-/// crontab editing is arbitrary code execution and stays out.
-/// Writes are .bak + atomic rename; other lines untouched.
+/// POST /api/cron: preset daily-reboot toggle only. Read errors
+/// other than NotFound refuse (never wipe the table, F8); .bak
+/// failure aborts; cron restart failure rolls back the file.
 fn cron_set(s: &Settings, body: &str) -> Result<String, String> {
     let fields = parse_form(body)?;
+    form_reject_unknown(&fields, &["cron_reboot_daily"])?;
     let value = form_get(&fields, "cron_reboot_daily")
-        .ok_or("cron_reboot_daily field required (HH:MM or off)")?;
+        .ok_or("cron_reboot_daily field required (HH:MM or off)")?
+        .to_string();
     let new_line = if value == "off" {
         None
     } else {
         let (h, m) = value.split_once(':')
             .ok_or("cron_reboot_daily must be HH:MM or off")?;
-        let h: u32 = h.parse()
-            .map_err(|_| "cron_reboot_daily must be HH:MM or off".to_string())?;
-        let m: u32 = m.parse()
-            .map_err(|_| "cron_reboot_daily must be HH:MM or off".to_string())?;
-        if h > 23 || m > 59 || h.to_string().len() > 2 || m.to_string().len() > 2 {
+        if h.len() != 2 || m.len() != 2
+            || !h.bytes().all(|b| b.is_ascii_digit())
+            || !m.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("cron_reboot_daily must be HH:MM or off".into());
+        }
+        let h: u32 = h.parse().unwrap();
+        let m: u32 = m.parse().unwrap();
+        if h > 23 || m > 59 {
             return Err("cron_reboot_daily must be HH:MM or off".into());
         }
         Some(format!("{m} {h} * * * /sbin/reboot # owrt-ctrl:daily-reboot"))
     };
     let _guard = lock_state(s)?;
+    if read_pending_strict(s)?.is_some() {
+        return Err("config transaction pending; cron change refused".into());
+    }
     let path = crontab_path();
-    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let existing = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read crontab: {e}; refusing to overwrite")),
+    };
+    // Only our exact marker suffix lines are managed (F10).
     let mut lines: Vec<String> = existing.lines()
-        .filter(|l| !l.contains("# owrt-ctrl:daily-reboot"))
+        .filter(|l| !l.trim_end().ends_with("# owrt-ctrl:daily-reboot"))
         .map(|l| l.to_string()).collect();
     if let Some(line) = &new_line { lines.push(line.clone()); }
-    let mut content = lines.join("\n");
+    let mut content = lines.join("
+");
     if !content.is_empty() { content.push('\n'); }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
+    let bak = PathBuf::from(format!("{}.bak", path.display()));
     if path.exists() {
-        let bak = PathBuf::from(format!("{}.bak", path.display()));
         fs::copy(&path, &bak)
-            .map_err(|e| format!("backup crontab: {e}"))?;
+            .map_err(|e| format!("backup crontab: {e}; aborting"))?;
+        fs::set_permissions(&bak, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod crontab bak: {e}"))?;
     }
-    let tmp = PathBuf::from(format!("{}.tmp-{}", path.display(),
-                                    std::process::id()));
-    {
-        let mut f = fs::OpenOptions::new().write(true).create(true)
-            .truncate(true).mode(0o600).open(&tmp)
-            .map_err(|e| format!("write crontab tmp: {e}"))?;
-        f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, &path).map_err(|e| format!("install crontab: {e}"))?;
+    atomic_write(&path, content.as_bytes(), 0o600)?;
     let cron_init = init_dir().join("cron");
-    if cron_init.exists() {
-        let script = cron_init.display().to_string();
-        run_cmd_timeout(&script, &["restart"], Duration::from_secs(30))
-            .map_err(|e| format!("crontab written but cron restart failed: {e}"))?;
+    if !cron_init.exists() {
+        // Roll back the file: a schedule that never runs must not
+        // report success.
+        if bak.exists() {
+            let _ = fs::copy(&bak, &path);
+        }
+        return Err("cron init script not found; crontab rolled back".into());
+    }
+    let script = cron_init.display().to_string();
+    let enable_r = run_cmd_timeout(&script, &["enable"],
+        Duration::from_secs(30));
+    let restart_r = run_cmd_timeout(&script, &["restart"],
+        Duration::from_secs(30));
+    if let Err(e) = enable_r.and(restart_r) {
+        if bak.exists() {
+            let _ = fs::copy(&bak, &path);
+            let _ = run_cmd_timeout(&script, &["restart"],
+                Duration::from_secs(30));
+        }
+        return Err(format!("cron enable/restart failed ({e}); \
+                            crontab rolled back"));
     }
     Ok(format!("{{\"daily_reboot\":{}}}",
-               jstr(new_line.as_ref().map(|_| value))))
+               jstr(new_line.as_ref().map(|_| value.as_str()))))
 }
 
 // Embedded panel (stage 9 UI): structured cards/tables rendered
 // with textContent/createElement only (no HTML string injection),
 // light/dark via prefers-color-scheme, responsive grid. The form
 // only POSTs whitelisted fields to /api/apply; secrets are
-// password inputs cleared after apply. Token in localStorage,
+// password inputs cleared after apply. Token in sessionStorage,
 // sent as X-Owrt-Token.
 const PANEL_HTML: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>owrt-ctrl 状态面板（阶段9）</title>
+<title>owrt-ctrl 状态面板（0.9.1）</title>
 <style>
 :root{--bg:#f4f6f8;--card:#fff;--text:#1a1d21;--muted:#6b7280;--border:#e2e6ea;
 --accent:#16794c;--accent-text:#fff;--danger:#b3261e;--warn:#9a6a00;--ok:#16794c;
@@ -3441,7 +4887,7 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 </style></head>
 <body><div class="wrap">
 <header><span class="dot" id="health_dot"></span>
-<h1>owrt-ctrl 状态面板</h1><span class="sub">阶段9 · 唯一管理面板+ WARP 开关 + 系统面 + 网络写</span></header>
+<h1>owrt-ctrl 状态面板</h1><span class="sub">0.9.1 · 唯一管理面板 + WARP 开关 + 系统面 + 网络写（仅可信 LAN 使用，明文 HTTP 无 TLS）</span></header>
 <div id="pending_box" style="display:none">
 <p class="warn" id="pending_text" style="margin:0"></p>
 <button id="btn_confirm">确认保留</button>
@@ -3472,6 +4918,8 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 <input id="f_ntp_server" maxlength="253" placeholder="例如 ntp.aliyun.com">
 </fieldset>
 <fieldset><legend>无线（改信道/功率/密码会断开无线客户端）</legend>
+<label>射频 wifi_device（0=第一射频，1=第二射频；信道须与频段匹配）</label>
+<select id="f_wifi_device"><option value="">0（默认）</option><option value="0">0</option><option value="1">1</option></select>
 <div class="row"><div><label>WiFi 名称 SSID</label>
 <input id="f_ssid" maxlength="32" placeholder="例如 MyWiFi"></div>
 <div><label>信道（auto 或常用信道）</label>
@@ -3490,9 +4938,9 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 <input id="f_lan_ip" maxlength="15" placeholder="例如 192.168.1.1"></div>
 <div><label>LAN 子网掩码</label>
 <input id="f_lan_netmask" maxlength="15" placeholder="255.255.255.0"></div></div>
-<div class="row3"><div><label>DHCP 起始地址段（2-254）</label>
+<div class="row3"><div><label>DHCP 起始地址段</label>
 <input id="f_dhcp_start" maxlength="3" placeholder="100"></div>
-<div><label>DHCP 地址数量（1-253）</label>
+<div><label>DHCP 地址数量</label>
 <input id="f_dhcp_limit" maxlength="3" placeholder="150"></div>
 <div><label>租期（如 12h / 7d / infinite）</label>
 <input id="f_dhcp_leasetime" maxlength="10" placeholder="12h"></div></div>
@@ -3539,13 +4987,15 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 <div><label>WAN 转发</label>
 <select id="f_zone_wan_forward"><option value="">不改</option><option>ACCEPT</option><option>REJECT</option><option>DROP</option></select></div></div>
 </fieldset>
-<label>令牌（必填：路由器上 cat /etc/owrt-ctrl/token 查看，存在本浏览器）</label>
+<label>令牌（必填：路由器上 cat /etc/owrt-ctrl/token 查看；只存本标签页 sessionStorage，关标签页即清）</label>
 <input id="f_token" type="password" placeholder="粘贴令牌">
+<button id="btn_token_clear" type="button">清除令牌</button>
+<button id="btn_token_rotate" type="button" class="danger">轮换令牌</button>
 <button id="btn_apply">应用（60 秒内需确认）</button>
 <p id="msg"></p>
 </div>
 <div class="card"><h2>WARP <span class="tag">Cloudflare · 原生 WireGuard · 默认关闭</span></h2>
-<p class="k">参数在你自己的电脑上用官方 WARP 客户端或 wgcf 生成后逐字段填入；路由器不做注册、不装第三方插件。私钥可在路由器本地生成（只显示公钥，私钥永不回显）。启用后流量经 Cloudflare，kill switch 会阻断 LAN 直连外网，DNS 走隧道；握手失败自动回滚。备份文件含私钥，妥善保管。</p>
+<p class="k">参数在你自己的电脑上用官方 WARP 客户端或 wgcf 生成后逐字段填入；路由器不做注册、不装第三方插件。私钥可在路由器本地生成（只显示公钥，私钥永不回显）。启用后流量经 Cloudflare，kill switch 会阻断 LAN 直连外网（含其它区域），DNS 走隧道并关闭 IPv6 RA DNS；客户端 DoH/DoT 无法拦截。端点填域名时隧道建立前靠 WAN DNS 解析。握手失败自动回滚。备份文件含私钥，妥善保管。</p>
 <div id="warp_status">加载中…</div>
 <div class="row"><div><label>对端公钥 warp_peer_pubkey（44 字符）</label>
 <input id="f_warp_peer_pubkey" maxlength="44" placeholder="base64 公钥"></div>
@@ -3569,7 +5019,7 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 <p id="warp_msg"></p>
 </div>
 <div class="card"><h2>系统 <span class="tag">服务 / 备份 / 重启 / 定时</span></h2>
-<p class="k">服务启停不走配置事务、没有自动恢复：误停 dnsmasq/firewall 会影响网络，靠手动启动或重启恢复。备份文件含 WiFi/PPPoE 密码，下载后妥善保管。恢复是全量替换配置，恢复前会自动快照当前配置。</p>
+<p class="k">关键服务不能开机禁用；误停 dnsmasq/firewall/dropbear 后 120 秒自动拉起（点“确认保持停止”才保持）。备份含 WiFi/PPPoE/WARP 私钥且未加密，下载用一次性短时令牌，下载后妥善保管并删除本地副本。恢复是全量替换：恢复前快照，恢复后 60 秒内确认，超时自动回滚。</p>
 <div id="sys_services">加载中…</div>
 <div class="row" style="margin-top:10px">
 <div><button id="btn_backup" type="button">创建配置备份</button></div>
@@ -3583,10 +5033,10 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 </div>
 <div class="card"><h2>固件升级 <span class="tag">守卫</span></h2>
 <p class="k">先把固件传到路由器固定路径：scp 固件.bin root@路由器:/tmp/owrt-upgrade.bin<br>
-升级前自动校验大小/机型/可选 sha256 并跑 sysupgrade -T 测试，再快照+备份配置；有待确认事务时拒绝升级。<br><b>升级默认保留配置</b>（keep config），不提供不保留配置升级。</p>
+升级前自动校验大小/机型/sha256（必填，先检查看摘要再填）并跑 sysupgrade -T 测试，再快照+备份配置；有待确认事务时拒绝升级。<br><b>升级默认保留配置</b>（keep config），不提供不保留配置升级。</p>
 <p id="upgrade_info">升级文件：读取中…</p>
-<label>期望 sha256（可选，64 位十六进制）</label>
-<input id="f_sha256" maxlength="64" placeholder="可留空">
+<label>期望 sha256（升级必填，64 位十六进制；先点检查固件看摘要）</label>
+<input id="f_sha256" maxlength="64" placeholder="检查后填入摘要">
 <button id="btn_upgrade_check">检查固件</button>
 <button id="btn_upgrade" class="danger">开始升级（会重启）</button>
 <p id="upgrade_msg"></p>
@@ -3610,8 +5060,28 @@ function listTable(head,rows){if(!rows.length)return el("p","empty","无");
   for(const c of r)tr.append(el("td",null,c==null||c===""?"—":String(c)));t.append(tr);}
  return t;}
 function setMsg(id,cls,text){const m=$(id);m.className=cls;m.textContent=text;}
-$("f_token").value=localStorage.getItem("owrt-ctrl-token")||"";
-$("f_token").addEventListener("change",e=>localStorage.setItem("owrt-ctrl-token",e.target.value));
+$("f_token").value=sessionStorage.getItem("owrt-ctrl-token")||"";
+let tokenTimer=null;
+$("f_token").addEventListener("input",e=>{
+ clearTimeout(tokenTimer);
+ tokenTimer=setTimeout(()=>{
+  sessionStorage.setItem("owrt-ctrl-token",e.target.value.trim());
+  tick();tickSys();tickRo();tickWarp();
+ },400);
+});
+$("btn_token_clear").onclick=()=>{
+ sessionStorage.removeItem("owrt-ctrl-token");$("f_token").value="";
+ setMsg("msg","ok","令牌已清除");
+};
+$("btn_token_rotate").onclick=async()=>{
+ if(!confirm("轮换令牌？旧令牌立即失效，新令牌会填入上方输入框。"))return;
+ try{
+  const d=await post("/api/token/rotate","");
+  $("f_token").value=d.token;
+  sessionStorage.setItem("owrt-ctrl-token",d.token);
+  setMsg("msg","warn","令牌已轮换，请保存新令牌："+d.token);
+ }catch(e){setMsg("msg","bad","轮换失败："+e.message);}
+};
 function writeHeaders(){
  const h={"Content-Type":"application/x-www-form-urlencoded"};
  const t=$("f_token").value.trim();
@@ -3624,7 +5094,7 @@ async function post(path,body){
  if(!r.ok)throw new Error(d.error||("HTTP "+r.status));
  return d;
 }
-const FIELDS=["hostname","lan_ip","ssid","timezone","ntp_server","wifi_channel",
+const FIELDS=["hostname","lan_ip","ssid","timezone","ntp_server","wifi_device","wifi_channel",
 "wifi_txpower","wifi_encryption","wifi_key","lease_name","lease_mac","lease_ip",
 "lan_netmask","dhcp_start","dhcp_limit","dhcp_leasetime","wan_proto","wan_ip",
 "wan_netmask","wan_gateway","wan_dns","wan_username","wan_password","fwd_name",
@@ -3632,22 +5102,28 @@ const FIELDS=["hostname","lan_ip","ssid","timezone","ntp_server","wifi_channel",
 "zone_lan_output","zone_lan_forward","zone_wan_input","zone_wan_output","zone_wan_forward"];
 $("btn_apply").onclick=async()=>{
  const p=new URLSearchParams();
+ const NO_TRIM=new Set(["wifi_key","wan_password","ssid","warp_private_key"]);
  for(const k of FIELDS){
-  const v=$("f_"+k).value.trim();
+  const raw=$("f_"+k).value;
+  const v=NO_TRIM.has(k)?raw:raw.trim();
   if(v)p.set(k,v);
  }
  if(![...p.keys()].length){setMsg("msg","warn","至少填一项");return;}
  const warns=[];
  const zl=$("f_zone_lan_input").value,zw=$("f_zone_wan_input").value;
- if(zl==="DROP"||zl==="REJECT")warns.push("LAN 入站改成 "+zl+" 会锁住管理面：你将无法点确认，60 秒后自动回滚。");
+ if(zl==="DROP"||zl==="REJECT")warns.push("LAN 入站改成 "+zl+" 会锁住管理面（服务端会拒绝此类自锁改动）。");
+ if($("f_zone_lan_output").value&&$("f_zone_lan_output").value!=="ACCEPT")warns.push("LAN 出站非 ACCEPT 会断开管理面回程（服务端会拒绝）。");
+ if($("f_zone_lan_forward").value==="DROP"||$("f_zone_lan_forward").value==="REJECT")warns.push("LAN 转发改成 DROP/REJECT 后内网设备无法上网。");
  if(zw==="ACCEPT")warns.push("WAN 入站改成 ACCEPT 会把路由器管理面暴露到外网，风险很高。");
+ if($("f_zone_wan_output").value&&$("f_zone_wan_output").value!=="ACCEPT")warns.push("WAN 出站非 ACCEPT 会断外网（服务端会拒绝）。");
+ if($("f_zone_wan_forward").value==="ACCEPT")warns.push("WAN 转发 ACCEPT 风险很高。");
  if(p.has("wan_proto")||p.has("wan_ip")||p.has("wan_username"))
   warns.push("改 WAN 上网方式：应用后会等最多 20 秒确认 WAN 拿到 IP，PPPoE 拨号慢可能超时自动回滚；改错断网，60 秒未确认自动恢复。");
  if(p.has("fwd_delete"))warns.push("将删除端口转发 "+p.get("fwd_delete")+"，60 秒内不确认自动恢复。");
  if(warns.length&&!confirm(warns.join("\n\n")+"\n\n确认继续？"))return;
  try{
   const d=await post("/api/apply",p.toString());
-  $("f_wifi_key").value="";$("f_wan_password").value="";
+  for(const k of FIELDS)$("f_"+k).value="";
   setMsg("msg","warn","已应用，"+d.confirm_within_seconds+" 秒内点确认保留，否则自动回滚");
   tick();
  }catch(e){setMsg("msg","bad","应用失败："+e.message);}
@@ -3679,7 +5155,9 @@ $("btn_rollback").onclick=async()=>{
  try{await post("/api/rollback");setMsg("msg","ok","已回滚");tick();}
  catch(e){setMsg("msg","bad","回滚失败："+e.message);}
 };
+let tickBusy=false;
 async function tick(){
+ if(tickBusy)return;tickBusy=true;
  try{
   const d=await (await fetch("/api/system",{headers:writeHeaders()})).json();
   const m=d.memory||{},disk=d.disk;
@@ -3701,12 +5179,16 @@ async function tick(){
   $("pending_box").style.display=d.pending?"block":"none";
   if(d.pending)$("pending_text").textContent="待确认："+d.pending.seconds_left+" 秒后自动回滚，确认无误请点确认保留";
   $("btn_apply").disabled=!!d.pending;
+  for(const id of ["btn_warp_on","btn_warp_off","btn_warp_genkey",
+   "btn_backup","btn_reboot","btn_cron_set","btn_cron_off"])
+   $(id).disabled=!!d.pending;
   const u=d.upgrade||{};
   $("upgrade_info").textContent="升级文件 "+(u.image||"/tmp/owrt-upgrade.bin")+"："+(u.present?(u.size+" 字节"):"未上传")+(u.marker?"（已有升级标记，拒绝重复升级）":"");
   $("btn_upgrade").disabled=!!d.pending||!u.present||!!u.marker;
   $("ifaces").replaceChildren(listTable(["接口","接收","发送"],
    (d.interfaces||[]).map(i=>[i.name,fmtB(i.rx_bytes),fmtB(i.tx_bytes)])));
  }catch(e){const b=$("main");b.replaceChildren(el("span","bad","读取失败："+e));}
+ finally{tickBusy=false;}
 }
 tick();setInterval(tick,3000);
 function renderNet(d){const box=$("ro_net");box.replaceChildren();
@@ -3759,7 +5241,7 @@ function svcBtn(name,action,label,danger){
  b.style.padding="4px 10px";b.style.margin="2px 4px 2px 0";b.style.fontSize="13px";
  b.onclick=async()=>{
   if((action==="stop"||action==="disable")&&
-     !confirm("确认对服务 "+name+" 执行 "+action+"？误停可能断网，且没有自动恢复。"))return;
+     !confirm("确认对服务 "+name+" 执行 "+action+"？关键服务误停 120 秒后自动拉起（除非点确认保持停止）；开机禁用关键服务会被拒绝。"))return;
   await sysAction("/api/service","service="+encodeURIComponent(name)+
    "&action="+action,name+" "+action+" 已执行").catch(()=>{});
  };
@@ -3794,7 +5276,8 @@ $("btn_warp_genkey").onclick=async()=>{
 $("btn_warp_on").onclick=async()=>{
  const p=new URLSearchParams();p.set("warp_enabled","1");
  for(const k of ["warp_peer_pubkey","warp_endpoint","warp_address4","warp_address6","warp_reserved","warp_mtu","warp_dns","warp_private_key"]){
-  const v=$("f_"+k).value.trim();if(v)p.set(k,v);
+  const raw=$("f_"+k).value;
+  const v=k==="warp_private_key"?raw:raw.trim();if(v)p.set(k,v);
  }
  if(!confirm("启用 WARP？流量将经 Cloudflare 出口，kill switch 阻断 LAN 直连外网，DNS 走隧道。握手失败会自动回滚；应用后 60 秒内需确认保留。"))return;
  try{
@@ -3829,7 +5312,8 @@ async function tickSys(){
      el("td",null,sv.enabled?"启用":"禁用"));
     const ops=el("td");
     ops.append(svcBtn(sv.name,"start","启动"),svcBtn(sv.name,"restart","重启"),
-     svcBtn(sv.name,"stop","停止",true),svcBtn(sv.name,"enable","开机启用"),
+     svcBtn(sv.name,"stop","停止",true),svcBtn(sv.name,"confirm_stop","确认保持停止"),
+     svcBtn(sv.name,"enable","开机启用"),
      svcBtn(sv.name,"disable","开机禁用",true));
     tr.append(ops);t.append(tr);
    }
@@ -3854,9 +5338,12 @@ async function tickSys(){
     const dl=el("button",null,"下载");dl.type="button";
     dl.style.padding="4px 10px";dl.style.margin="2px 4px 2px 0";dl.style.fontSize="13px";
     dl.onclick=async()=>{
+     if(!confirm("下载备份 "+b.name+"？文件含 WiFi/PPPoE/WARP 私钥且未加密，请妥善保管。"))return;
      try{
-      const rr=await fetch("/api/backup/download?name="+encodeURIComponent(b.name),
-       {headers:writeHeaders()});
+      const td=await post("/api/backup/download-token",
+       "name="+encodeURIComponent(b.name));
+      const rr=await fetch("/api/backup/download?name="+
+       encodeURIComponent(b.name)+"&dt="+encodeURIComponent(td.download_token));
       if(!rr.ok)throw new Error("HTTP "+rr.status);
       const blob=await rr.blob();
       const a=document.createElement("a");
@@ -3868,7 +5355,7 @@ async function tickSys(){
     rs.style.padding="4px 10px";rs.style.margin="2px 4px 2px 0";rs.style.fontSize="13px";
     rs.onclick=async()=>{
      if(!confirm("恢复备份 "+b.name+"？将全量替换当前配置。"))return;
-     if(!confirm("再次确认：恢复前会自动快照当前配置，可手动回滚。继续？"))return;
+     if(!confirm("再次确认：恢复前自动快照，恢复后 60 秒内需确认保留，超时自动回滚（LAN IP 变了要在新地址确认）。继续？"))return;
      await sysAction("/api/restore","name="+encodeURIComponent(b.name)+
       "&confirm=yes","已恢复 "+b.name).catch(()=>{});
     };
@@ -3884,7 +5371,7 @@ async function tickSys(){
  }catch(e){}
 }
 $("btn_backup").onclick=async()=>{
- if(!confirm("创建配置备份？备份含 WiFi/PPPoE 密码。"))return;
+ if(!confirm("创建配置备份？备份含 WiFi/PPPoE/WARP 私钥且未加密。"))return;
  await sysAction("/api/backup","","备份已创建").catch(()=>{});
 };
 $("btn_reboot").onclick=async()=>{
@@ -3901,7 +5388,6 @@ $("btn_cron_set").onclick=async()=>{
 $("btn_cron_off").onclick=async()=>{
  await sysAction("/api/cron","cron_reboot_daily=off","每日重启已关闭").catch(()=>{});
 };
-$("f_token").addEventListener("change",tickSys);
 tickSys();setInterval(tickSys,15000);
 const RENDER={net:renderNet,wifi:renderWifi,dhcp:renderDhcp,firewall:renderFirewall};
 async function tickRo(){
@@ -3919,7 +5405,6 @@ async function tickRo(){
   }catch(e){elx.replaceChildren(el("span","bad","读取失败："+e));}
  }
 }
-$("f_token").addEventListener("change",tickRo);
 $("log_filter").addEventListener("change",()=>{window.__logsForce=1;tickRo().then(()=>window.__logsForce=0);});
 $("btn_logs_refresh").onclick=()=>{window.__logsForce=1;tickRo().then(()=>window.__logsForce=0);};
 tickRo();setInterval(tickRo,15000);
@@ -3929,19 +5414,51 @@ tickRo();setInterval(tickRo,15000);
 // ---------- HTTP API (stage 1: status/confirm/rollback;
 // stage 2: GET / panel + GET /api/system;
 // stage 3: POST /api/apply whitelist writes + optional token) ----------
+fn reason_phrase(code: u16) -> &'static str {
+    match code {
+        200 => "OK", 400 => "Bad Request", 401 => "Unauthorized",
+        403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 409 => "Conflict",
+        413 => "Payload Too Large", 429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error", 501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+const SECURITY_HEADERS: &str =
+    "Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; \
+     base-uri 'none'; form-action 'self'
+\
+     X-Frame-Options: DENY
+X-Content-Type-Options: nosniff
+\
+     Cache-Control: no-store
+Referrer-Policy: no-referrer
+";
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &str) {
+    let ctype = if ctype == "application/json" {
+        "application/json; charset=utf-8"
+    } else { ctype };
     let resp = format!(
-        "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len());
+        "HTTP/1.1 {code} {}
+Content-Type: {ctype}
+\
+         Content-Length: {}
+{SECURITY_HEADERS}\
+         Connection: close
+
+{body}",
+        reason_phrase(code), body.len());
     let _ = stream.write_all(resp.as_bytes());
 }
 fn respond_bytes(stream: &mut TcpStream, code: u16, ctype: &str,
                  filename: &str, body: &[u8]) {
     let head = format!(
-        "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\n\
-         Content-Length: {}\r\n\
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\n\
+         Content-Length: {}\r\n{SECURITY_HEADERS}\
          Content-Disposition: attachment; filename=\"{filename}\"\r\n\
-         Connection: close\r\n\r\n", body.len());
+         Connection: close\r\n\r\n", reason_phrase(code), body.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
 }
@@ -3949,7 +5466,49 @@ fn json_err(code: u16, msg: &str) -> (u16, &'static str, String) {
     (code, "application/json", format!("{{\"error\":\"{}\"}}", esc(msg)))
 }
 
+/// Per-IP 401 rate limit (B6/E5): 5 failures -> 60s block,
+/// doubling per further failure, capped 15min. Logged.
+fn auth_rate_check(ip: &str) -> bool {
+    let map = auth_fails();
+    let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(ip) {
+        Some((_, until)) => std::time::Instant::now() >= *until,
+        None => true,
+    }
+}
+fn auth_fails() -> &'static Mutex<std::collections::HashMap<String,
+    (u32, std::time::Instant)>> {
+    static MAP: std::sync::OnceLock<Mutex<std::collections::HashMap<String,
+        (u32, std::time::Instant)>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+fn auth_rate_record(ip: &str, success: bool) {
+    let map = auth_fails();
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if success {
+        guard.remove(ip);
+        return;
+    }
+    let entry = guard.entry(ip.to_string())
+        .or_insert((0, std::time::Instant::now()));
+    entry.0 += 1;
+    if entry.0 >= 5 {
+        let block_s = (60u64 << (entry.0 - 5).min(4)).min(900);
+        entry.1 = std::time::Instant::now()
+            + Duration::from_secs(block_s);
+        eprintln!("owrt-ctrl: auth failures from {ip}: {} (blocked {block_s}s)",
+            entry.0);
+    } else {
+        eprintln!("owrt-ctrl: auth failure from {ip} ({})", entry.0);
+    }
+    if guard.len() > 1024 {
+        guard.retain(|_, (_, until)| *until > std::time::Instant::now());
+    }
+}
 fn handle_http(s: &Settings, mut stream: TcpStream) {
+    let peer_ip = stream.peer_addr()
+        .map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     // Read headers (16KiB cap -> 431), then exactly Content-Length
@@ -3966,6 +5525,7 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
                 "{\"error\":\"request headers too large\"}");
             return;
         }
+        if std::time::Instant::now() > deadline { break None; }
         match stream.read(&mut buf) {
             Ok(0) | Err(_) => break None,
             Ok(n) => raw.extend_from_slice(&buf[..n]),
@@ -3974,9 +5534,18 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
     let Some(header_end) = header_end else { return };
     let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
     let mut lines = head.lines();
-    let mut parts = lines.next().unwrap_or("").split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let raw_path = parts.next().unwrap_or("/").to_string();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let raw_path = parts.next().unwrap_or("").to_string();
+    let version = parts.next().unwrap_or("");
+    if method.is_empty() || !raw_path.starts_with('/')
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || parts.next().is_some() {
+        respond(&mut stream, 400, "application/json",
+            "{\"error\":\"bad request line\"}");
+        return;
+    }
     let (path, query) = match raw_path.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (raw_path.clone(), String::new()),
@@ -3991,18 +5560,42 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
     let mut origin: Option<String> = None;
     let mut host: Option<String> = None;
     let mut chunked = false;
+    let mut seen_headers: Vec<String> = Vec::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            match k.trim().to_ascii_lowercase().as_str() {
-                "content-length" => content_length = v.trim().parse().unwrap_or(0),
-                "x-owrt-token" => provided_token = Some(v.trim().to_string()),
-                "origin" => origin = Some(v.trim().to_string()),
-                "host" => host = Some(v.trim().to_string()),
-                "transfer-encoding" => {
-                    chunked = v.trim().to_ascii_lowercase().contains("chunked");
-                }
-                _ => {}
+        if line.trim().is_empty() { continue; }
+        let Some((k, v)) = line.split_once(':') else {
+            respond(&mut stream, 400, "application/json",
+                "{\"error\":\"bad header line\"}");
+            return;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        if matches!(key.as_str(), "content-length" | "host" | "origin"
+                    | "x-owrt-token") {
+            if seen_headers.contains(&key) {
+                respond(&mut stream, 400, "application/json",
+                    "{\"error\":\"duplicate header\"}");
+                return;
             }
+            seen_headers.push(key.clone());
+        }
+        match key.as_str() {
+            "content-length" => {
+                match v.trim().parse::<usize>() {
+                    Ok(n) => content_length = n,
+                    Err(_) => {
+                        respond(&mut stream, 400, "application/json",
+                            "{\"error\":\"bad content-length\"}");
+                        return;
+                    }
+                }
+            }
+            "x-owrt-token" => provided_token = Some(v.trim().to_string()),
+            "origin" => origin = Some(v.trim().to_string()),
+            "host" => host = Some(v.trim().to_string()),
+            "transfer-encoding" => {
+                chunked = v.trim().to_ascii_lowercase().contains("chunked");
+            }
+            _ => {}
         }
     }
     if chunked {
@@ -4016,13 +5609,26 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
         return;
     }
     while raw.len() < header_end + content_length {
+        if std::time::Instant::now() > deadline { break; }
         match stream.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => raw.extend_from_slice(&buf[..n]),
         }
     }
-    let body = String::from_utf8_lossy(
-        &raw[header_end..(header_end + content_length).min(raw.len())]).to_string();
+    if raw.len() < header_end + content_length {
+        respond(&mut stream, 400, "application/json",
+            "{\"error\":\"truncated body\"}");
+        return;
+    }
+    let body = match String::from_utf8(
+        raw[header_end..header_end + content_length].to_vec()) {
+        Ok(b) => b,
+        Err(_) => {
+            respond(&mut stream, 400, "application/json",
+                "{\"error\":\"body is not valid UTF-8\"}");
+            return;
+        }
+    };
     // Write gate: Origin/Host first (403), then token (401). Auth
     // is always on: resolve_token generates a persisted token when
     // none is configured.
@@ -4030,11 +5636,16 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
         if !origin_ok(origin.as_deref(), host.as_deref()) {
             return Some(json_err(403, "origin does not match host"));
         }
+        if !auth_rate_check(&peer_ip) {
+            return Some(json_err(429, "too many auth failures; wait"));
+        }
         match resolve_token(s) {
             Ok(expected) => {
                 if token_ok(provided_token.as_deref(), &expected) {
+                    auth_rate_record(&peer_ip, true);
                     None
                 } else {
+                    auth_rate_record(&peer_ip, false);
                     Some(json_err(401, "missing or wrong X-Owrt-Token"))
                 }
             }
@@ -4042,14 +5653,22 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
         }
     };
     if method == "GET" && path == "/api/backup/download" {
-        if let Some((code, ctype, resp_body)) = write_gate(s) {
+        let mut name = String::new();
+        let mut dt = String::new();
+        for kv in query.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                match k {
+                    "name" => name = url_decode(v).unwrap_or_default(),
+                    "dt" => dt = url_decode(v).unwrap_or_default(),
+                    _ => {}
+                }
+            }
+        }
+        if let Err(e) = consume_download_token(s, &name, &dt) {
+            let (code, ctype, resp_body) = json_err(401, &e);
             respond(&mut stream, code, ctype, &resp_body);
             return;
         }
-        let name = query.split('&').find_map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            if k == "name" { url_decode(v).ok() } else { None }
-        }).unwrap_or_default();
         match backup_download(s, &name) {
             Ok((name, bytes)) => respond_bytes(
                 &mut stream, 200, "application/gzip", &name, &bytes),
@@ -4112,12 +5731,16 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
             if let Some(err) = write_gate(s) {
                 err
             } else {
-                match parse_apply_body_settings(s, &body) {
-                    // Validation failed: no snapshot, no pending.
-                    Err(e) => json_err(400, &e),
-                    Ok(changes) => match apply(s, &changes) {
-                        Ok(p) => {
-                            spawn_watchdog(&p.token);
+                // Parse (ctx read) + apply under one lock: no
+                // cross-field TOCTOU between concurrent applies.
+                let locked = (|| -> Result<Pending, String> {
+                    let _guard = lock_state(s)?;
+                    let changes = parse_apply_body_settings(s, &body)?;
+                    apply_locked(s, &changes)
+                })();
+                match locked {
+                    Ok(p) => match spawn_watchdog(&p.token) {
+                        Ok(()) => {
                             let left = uptime_now()
                                 .map(|n| seconds_left(p.deadline_uptime, n))
                                 .unwrap_or(s.timeout_s);
@@ -4126,10 +5749,40 @@ fn handle_http(s: &Settings, mut stream: TcpStream) {
                                  \"snapshot\":\"{}\"}}",
                                 left, esc(&p.snapshot.display().to_string())))
                         }
-                        Err(e) => json_err(409, &e),
+                        Err(e) => {
+                            let rb = rollback(s);
+                            json_err(500, &format!(
+                                "watchdog spawn failed ({e}); rollback: {:?}",
+                                rb.map(|d| d.display().to_string())))
+                        }
                     },
+                    Err(e) => json_err(409, &e),
                 }
             }
+        }
+        ("POST", "/api/backup/download-token") => {
+            if let Some(err) = write_gate(s) { err }
+            else {
+                let fields = parse_form(&body).unwrap_or_default();
+                match form_get(&fields, "name")
+                    .ok_or_else(|| "name field required".to_string())
+                    .and_then(|n| issue_download_token(s, n)
+                        .map(|t| (n.to_string(), t))) {
+                    Ok((name, token)) => (200, "application/json", format!(
+                        "{{\"name\":\"{}\",\"download_token\":\"{}\",\
+                         \"expires_in_seconds\":300}}",
+                        esc(&name), esc(&token))),
+                    Err(e) => json_err(400, &e),
+                }
+            }
+        }
+        ("POST", "/api/token/rotate") => {
+            if let Some(err) = write_gate(s) { err }
+            else { match rotate_token(s) {
+                Ok(t) => (200, "application/json", format!(
+                    "{{\"token\":\"{}\",\"note\":\"old token invalid now;                      update the panel token field\"}}", esc(&t))),
+                Err(e) => json_err(409, &e),
+            } }
         }
         ("POST", "/api/confirm") => {
             if let Some(err) = write_gate(s) {
@@ -4231,35 +5884,92 @@ static ACTIVE_CONN: AtomicUsize = AtomicUsize::new(0);
 const MAX_CONN: usize = 32;
 
 fn serve(s: &Settings) -> Result<(), String> {
-    // Auth on by default: create/persist the token before serving.
-    resolve_token(s)?;
-    // Reboot/legacy/expired pending rolls back now; a same-boot
-    // pending inside its window gets its watchdog respawned.
+    // Boot recovery first (E9): a bad pending rolls back even if
+    // token resolution would fail. Failure is logged and surfaced
+    // in status, not silently served over.
     match boot_recover(s) {
-        Ok(Some(token)) => spawn_watchdog(&token),
+        Ok(Some(token)) => {
+            if let Err(e) = spawn_watchdog(&token) {
+                eprintln!("owrt-ctrl: {e}");
+            }
+        }
         Ok(None) => {}
-        Err(e) => eprintln!("owrt-ctrl boot recovery: {e}"),
+        Err(e) => {
+            eprintln!("owrt-ctrl boot recovery FAILED: {e}");
+            if let Ok(mut g) = BOOT_ERROR.lock() {
+                *g = Some(e);
+            }
+        }
+    }
+    resolve_token(s)?;
+    // WAN exposure warning (C1/E2): panel is plain HTTP on LAN;
+    // if the wan zone accepts input, it may face the internet.
+    if let Some(secs) = uci_file(s, "firewall") {
+        for sec in secs.iter().filter(|x| x.typ == "zone") {
+            if sec.get("name") == Some("wan")
+                && sec.get("input") == Some("ACCEPT") {
+                eprintln!("owrt-ctrl WARNING: wan zone input=ACCEPT;                            plain-HTTP panel may be exposed to WAN");
+            }
+        }
     }
     let addr = env::var("OWRT_CTRL_ADDR").unwrap_or_else(|_| "0.0.0.0:8081".into());
     let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
     eprintln!("owrt-ctrl listening on {addr}");
+    // Per-IP connection cap (E8) on top of the global cap.
+    static PER_IP: Mutex<Option<std::collections::HashMap<String, usize>>> =
+        Mutex::new(None);
     for stream in listener.incoming() {
-        if let Ok(mut st) = stream {
-            if ACTIVE_CONN.fetch_add(1, Ordering::SeqCst) >= MAX_CONN {
-                ACTIVE_CONN.fetch_sub(1, Ordering::SeqCst);
-                respond(&mut st, 503, "application/json",
-                    "{\"error\":\"too many connections\"}");
-                continue;
+        match stream {
+            Ok(mut st) => {
+                let ip = st.peer_addr().map(|a| a.ip().to_string())
+                    .unwrap_or_else(|_| "?".into());
+                let over_ip = {
+                    let mut g = PER_IP.lock().unwrap_or_else(|e| e.into_inner());
+                    let map = g.get_or_insert_with(Default::default);
+                    let n = map.entry(ip.clone()).or_insert(0);
+                    *n += 1;
+                    *n > 8
+                };
+                if over_ip
+                    || ACTIVE_CONN.fetch_add(1, Ordering::SeqCst) >= MAX_CONN {
+                    if !over_ip {
+                        ACTIVE_CONN.fetch_sub(1, Ordering::SeqCst);
+                    } else {
+                        let mut g = PER_IP.lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(map) = g.as_mut() {
+                            if let Some(n) = map.get_mut(&ip) {
+                                *n = n.saturating_sub(1);
+                            }
+                        }
+                    }
+                    respond(&mut st, 503, "application/json",
+                        "{\"error\":\"too many connections\"}");
+                    continue;
+                }
+                let s2 = s.clone();
+                thread::spawn(move || {
+                    handle_http(&s2, st);
+                    ACTIVE_CONN.fetch_sub(1, Ordering::SeqCst);
+                    let mut g = PER_IP.lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(map) = g.as_mut() {
+                        if let Some(n) = map.get_mut(&ip) {
+                            *n = n.saturating_sub(1);
+                            if *n == 0 { map.remove(&ip); }
+                        }
+                    }
+                });
             }
-            let s2 = s.clone();
-            thread::spawn(move || {
-                handle_http(&s2, st);
-                ACTIVE_CONN.fetch_sub(1, Ordering::SeqCst);
-            });
+            Err(e) => {
+                eprintln!("owrt-ctrl: accept error: {e}");
+                thread::sleep(Duration::from_millis(200));
+            }
         }
     }
     Ok(())
 }
+static BOOT_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 // ---------- CLI ----------
 fn main() {
@@ -4276,7 +5986,7 @@ fn main() {
             }
         }
         "apply" => apply(&s, &args[1..]).map(|p| {
-            spawn_watchdog(&p.token);
+            let _ = spawn_watchdog(&p.token);
             format!("applied; confirm within {}s (owrt-ctrl confirm) or auto-rollback to {}",
                 uptime_now().map(|n| seconds_left(p.deadline_uptime, n))
                     .unwrap_or(s.timeout_s),
@@ -4307,7 +6017,13 @@ fn main() {
         "service" => {
             let name = args.get(1).map(|x| x.as_str()).unwrap_or("");
             let action = args.get(2).map(|x| x.as_str()).unwrap_or("");
-            service_action(&s, &format!("service={name}&action={action}"))
+            if !SERVICE_WHITELIST.contains(&name)
+                || !matches!(action, "start" | "stop" | "restart"
+                             | "enable" | "disable" | "confirm_stop") {
+                Err("usage: service <whitelisted-name> <start|stop|restart|enable|disable|confirm_stop>".into())
+            } else {
+                service_action(&s, &format!("service={name}&action={action}"))
+            }
         }
         "reboot" => {
             if args[1..].iter().any(|a| a == "--yes") {
@@ -4319,7 +6035,9 @@ fn main() {
         "backup" => backup_create(&s),
         "restore" => {
             let name = args.get(1).map(|x| x.as_str()).unwrap_or("");
-            if args[1..].iter().any(|a| a == "--yes") {
+            if !backup_name_ok(name) {
+                Err("restore needs a backup-<epoch>.tar.gz name".into())
+            } else if args[1..].iter().any(|a| a == "--yes") {
                 restore_backup(&s, &format!("name={name}&confirm=yes"))
             } else {
                 Err("restore needs <backup-name> --yes".into())
@@ -4327,12 +6045,16 @@ fn main() {
         }
         "cron-reboot" => {
             let v = args.get(1).map(|x| x.as_str()).unwrap_or("");
-            cron_set(&s, &format!("cron_reboot_daily={v}"))
+            if v != "off" && !(v.len() == 5 && v.as_bytes()[2] == b':') {
+                Err("cron-reboot needs HH:MM or off".into())
+            } else {
+                cron_set(&s, &format!("cron_reboot_daily={v}"))
+            }
         }
         "serve" => serve(&s).map(|()| String::new()),
         "boot-recover" => boot_recover(&s).map(|pending| match pending {
             Some(token) => {
-                spawn_watchdog(&token);
+                let _ = spawn_watchdog(&token);
                 "pending transaction still in confirm window; watchdog respawned".into()
             }
             None => "no pending transaction (or rolled back)".into(),
@@ -4356,7 +6078,9 @@ fn main() {
             }
         }
         "watchdog" => {
-            let token = args.get(1).cloned().unwrap_or_default();
+            let token = env::var("OWRT_CTRL_WATCHDOG_TOKEN")
+                .ok().filter(|t| !t.is_empty())
+                .or_else(|| args.get(1).cloned()).unwrap_or_default();
             watchdog(&s, &token, |secs| thread::sleep(Duration::from_secs(secs.max(1))))
         }
         other => Err(format!(
@@ -4532,7 +6256,8 @@ mod tests {
         assert!(PANEL_HTML.contains("/api/confirm"));
         assert!(PANEL_HTML.contains("/api/rollback"));
         assert!(PANEL_HTML.contains("X-Owrt-Token"));
-        assert!(PANEL_HTML.contains("localStorage"));
+        assert!(PANEL_HTML.contains("sessionStorage"));
+        assert!(!PANEL_HTML.contains("localStorage"));
         for field in ["hostname", "lan_ip", "ssid"] {
             assert!(PANEL_HTML.contains(field), "missing field {field}");
         }
@@ -4652,8 +6377,8 @@ mod tests {
         assert_eq!(resolve_token(&s).unwrap(), t1);
         // Configured token wins over the file.
         let mut s2 = s.clone();
-        s2.token = Some("configured-token".into());
-        assert_eq!(resolve_token(&s2).unwrap(), "configured-token");
+        s2.token = Some("configured-token-0123456789abcdef".into());
+        assert_eq!(resolve_token(&s2).unwrap(), "configured-token-0123456789abcdef");
     }
 
     #[test]
@@ -4710,9 +6435,16 @@ mod tests {
     fn rollback_without_pending_refused_and_lan_ip_strict() {
         let (s, _root) = temp_settings("nopending");
         assert!(rollback(&s).is_err());
-        for bad in ["127.0.0.1","224.0.0.1","169.254.1.1","192.168.1.0","192.168.1.255","0.0.0.0"] {
+        for bad in ["127.0.0.1","224.0.0.1","169.254.1.1","8.8.8.8","0.0.0.0"] {
             assert!(validate_lan_ip(bad).is_err(), "{bad}");
         }
+        // Network/broadcast judged against the actual mask (0.9.1):
+        // 192.168.1.0 is broadcast-ish under /24 but a host under /16.
+        let m24: std::net::Ipv4Addr = "255.255.255.0".parse().unwrap();
+        let m16: std::net::Ipv4Addr = "255.255.0.0".parse().unwrap();
+        assert!(check_host_in_subnet("192.168.1.0".parse().unwrap(), m24, "lan_ip").is_err());
+        assert!(check_host_in_subnet("192.168.1.255".parse().unwrap(), m24, "lan_ip").is_err());
+        assert!(check_host_in_subnet("192.168.1.0".parse().unwrap(), m16, "lan_ip").is_ok());
         assert!(validate_lan_ip("192.168.1.1").is_ok());
     }
     #[test]
@@ -4785,6 +6517,7 @@ mod tests {
             deadline_uptime: 1e12,
             boot_id: "boot-A".into(),
             legacy: false,
+            touched: Vec::new(),
             token: "t".into(),
         }).unwrap();
         for _ in 0..14 { snapshot(&s, "manual").unwrap(); }
@@ -4923,8 +6656,10 @@ mod tests {
         let log = root.join("sysupgrade.log");
         let script = format!(
             "#!/bin/sh\necho \"$@\" >> {log}\n\
-             if [ \"$1\" = -b ]; then echo backup-data > \"$2\"; fi\nexit 0\n",
+             if [ \"$1\" = -b ]; then echo backup-data > \"$2\"; exit 0; fi\n\
+             if [ \"$1\" = -T ]; then exit 0; fi\nsleep 5\n",
             log = log.display());
+        env::set_var("OWRT_CTRL_UPGRADE_SPAWN_WAIT_MS", "200");
         fake_upgrade_env(&root, 1024 * 1024, &script);
         let info = upgrade_check(&s, None).unwrap();
         assert_eq!(info.size, 1024 * 1024);
@@ -4936,13 +6671,13 @@ mod tests {
         let mut logged = String::new();
         for _ in 0..50 {
             logged = fs::read_to_string(&log).unwrap_or_default();
-            if logged.lines().any(|l| l.ends_with("owrt-upgrade.bin")
+            if logged.lines().any(|l| l.ends_with("upgrade.bin")
                 && !l.starts_with("-T")) { break; }
             thread::sleep(Duration::from_millis(100));
         }
         assert!(logged.contains("-T "), "{logged}");
         assert!(logged.contains("-b "), "{logged}");
-        assert!(logged.lines().any(|l| l.ends_with("owrt-upgrade.bin")
+        assert!(logged.lines().any(|l| l.ends_with("upgrade.bin")
             && !l.starts_with('-')), "{logged}");
         // Second upgrade refused by marker.
         assert!(upgrade(&s, None).unwrap_err().contains("marker"));
@@ -5166,6 +6901,9 @@ mod tests {
             "dhcp.host_my_printer.name=my-printer".to_string(),
             "dhcp.host_my_printer.mac=aa:bb:cc:dd:ee:ff".to_string(),
             "dhcp.host_my_printer.ip=192.168.1.50".to_string(),
+            "!del dhcp.host_my_printer.duid".to_string(),
+            "!del dhcp.host_my_printer.leasetime".to_string(),
+            "!del dhcp.host_my_printer.hostid".to_string(),
         ]);
         assert!(parse_apply_body("lease_name=x&lease_ip=192.168.1.50").is_err());
         assert!(parse_apply_body(
@@ -5176,7 +6914,7 @@ mod tests {
         let c = parse_apply_body("timezone=UTC&lease_name=a&lease_mac=aa:bb:cc:dd:ee:01&lease_ip=10.0.0.9").unwrap();
         assert_eq!(c[0], "system.@system[0].zonename=UTC");
         assert_eq!(c[1], "system.@system[0].timezone=UTC0");
-        assert_eq!(c.len(), 6);
+        assert_eq!(c.len(), 9);
     }
     #[test]
     fn stage6_panel_fields_and_key_write_only() {
@@ -5205,8 +6943,8 @@ mod tests {
         for (k, v) in [("wan_proto", "static"), ("wan_proto", "pppoe"),
                        ("lan_netmask", "255.255.0.255"),
                        ("lan_netmask", "255.255.255.254"),
-                       ("dhcp_start", "1"), ("dhcp_start", "255"),
-                       ("dhcp_limit", "0"), ("dhcp_limit", "254"),
+                       ("dhcp_start", "0"),
+                       ("dhcp_limit", "0"),
                        ("dhcp_leasetime", "12x"), ("dhcp_leasetime", "0h"),
                        ("dhcp_leasetime", "h"),
                        ("zone_lan_input", "accept"),
@@ -5259,7 +6997,7 @@ mod tests {
         assert!(PANEL_HTML.contains("prefers-color-scheme"));
         assert!(PANEL_HTML.contains("createElement"));
         assert!(!PANEL_HTML.contains("innerHTML"));
-        assert!(PANEL_HTML.contains("阶段9"));
+        assert!(PANEL_HTML.contains("0.9.1"));
     }
     #[test]
     fn stage7_logs_query_and_lease_filter() {
@@ -5343,10 +7081,12 @@ mod tests {
     #[test]
     fn stage8_dhcp_pool_joint_validation() {
         let (s, _root) = stage8_settings("dhcp-pool");
+        // 200..=254 is exactly the last valid pool under /24 (0.9.1
+        // off-by-one fix); 200+56 would reach broadcast offset 255.
         assert!(parse_apply_body_settings(&s,
-            "dhcp_start=200&dhcp_limit=55").is_err());
+            "dhcp_start=200&dhcp_limit=56").is_err());
         assert!(parse_apply_body_settings(&s,
-            "dhcp_start=200&dhcp_limit=54").is_ok());
+            "dhcp_start=200&dhcp_limit=55").is_ok());
         // Merged with current limit=150: start alone can overflow.
         assert!(parse_apply_body_settings(&s, "dhcp_start=200").is_err());
         assert!(parse_apply_body_settings(&s, "dhcp_limit=54").is_ok());
@@ -5490,10 +7230,15 @@ mod tests {
             .status().unwrap();
         assert!(st.success());
         assert!(restore_backup(&s, "name=backup-424242.tar.gz").is_err());
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
         let j = restore_backup(&s,
             "name=backup-424242.tar.gz&confirm=yes").unwrap();
         assert!(j.contains("pre-restore") || j.contains("snapshot"), "{j}");
+        assert!(j.contains("confirm_within_seconds"), "{j}");
         assert!(latest_snapshot(&s).is_some());
+        // Restore is transactional now: confirm keeps it.
+        confirm(&s).unwrap();
+        env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
         env::remove_var("OWRT_CTRL_SYSUPGRADE");
     }
     #[test]
@@ -5504,7 +7249,12 @@ mod tests {
         fs::create_dir_all(crontab.parent().unwrap()).unwrap();
         fs::write(&crontab, "0 3 * * * /usr/bin/other-job\n").unwrap();
         env::set_var("OWRT_CTRL_CRONTAB", crontab.display().to_string());
-        env::set_var("OWRT_CTRL_INIT_DIR", root.join("no-init").display().to_string());
+        let cron_init = root.join("init.d");
+        fs::create_dir_all(&cron_init).unwrap();
+        fs::write(cron_init.join("cron"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(cron_init.join("cron"),
+            fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_INIT_DIR", cron_init.display().to_string());
         assert!(cron_set(&s, "cron_reboot_daily=25:00").is_err());
         cron_set(&s, "cron_reboot_daily=04:30").unwrap();
         let text = fs::read_to_string(&crontab).unwrap();
@@ -5525,7 +7275,7 @@ mod tests {
     }
     #[test]
     fn stage8_panel_system_card() {
-        assert!(PANEL_HTML.contains("阶段9"));
+        assert!(PANEL_HTML.contains("0.9.1"));
         assert!(PANEL_HTML.contains("sys_services"));
         assert!(PANEL_HTML.contains("btn_backup"));
         assert!(PANEL_HTML.contains("btn_reboot"));
@@ -5538,7 +7288,7 @@ mod tests {
     }
 
     // ---- stage 9: LuCI removal surface + WARP ----
-    const WARP_PUB: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const WARP_PUB: &str = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
     fn warp_body(extra: &str) -> String {
         format!("warp_enabled=1&warp_peer_pubkey={}&warp_endpoint=\
                  engage.cloudflareclient.com:2408&warp_address4=\
@@ -5624,12 +7374,12 @@ mod tests {
         warp_genkey(&s, "confirm=yes").unwrap();
         rollback(&s).unwrap();
         // Handshake check passes with fake wg, fails with zero.
-        assert!(warp_handshake_check().0);
+        assert!(warp_handshake_check(0, None).0);
         let wg0 = root.join("wg0");
         fs::write(&wg0, "#!/bin/sh\necho 'peerkey 0'\n").unwrap();
         fs::set_permissions(&wg0, fs::Permissions::from_mode(0o755)).unwrap();
         env::set_var("OWRT_CTRL_WG_CMD", wg0.display().to_string());
-        assert!(!warp_handshake_check().0);
+        assert!(!warp_handshake_check(0, None).0);
         env::remove_var("OWRT_CTRL_WG_CMD");
         env::remove_var("OWRT_CTRL_WARP_WAIT_S");
         env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
@@ -5665,7 +7415,7 @@ mod tests {
     }
     #[test]
     fn stage9_panel_warp_card_no_luci() {
-        assert!(PANEL_HTML.contains("阶段9"));
+        assert!(PANEL_HTML.contains("0.9.1"));
         assert!(PANEL_HTML.contains("btn_warp_on"));
         assert!(PANEL_HTML.contains("btn_warp_genkey"));
         assert!(PANEL_HTML.contains("f_warp_private_key"));
@@ -5674,6 +7424,316 @@ mod tests {
         assert!(!SERVICE_WHITELIST.contains(&"uhttpd"));
         assert!(SERVICE_WHITELIST.contains(&"cron"));
         assert!(SERVICE_WHITELIST.contains(&"dropbear"));
+    }
+
+    // ---- 0.9.1 thorough-fix regression tests ----
+    #[test]
+    fn fix091_unknown_prefix_keys_rejected() {
+        assert!(parse_apply_body("lease_foo=1").is_err());
+        assert!(parse_apply_body("warp_foo=1").is_err());
+        assert!(parse_apply_body("warp_enabled=1&warp_foo=1").is_err());
+        assert!(parse_apply_body("dhcp_leasetime=12é").is_err());
+        assert!(validate_leasetime("12é").is_err());
+    }
+    #[test]
+    fn fix091_corrupt_pending_and_manifest_rejected() {
+        let (s, _root) = temp_settings("corrupt091");
+        ensure_state_dir(&s).unwrap();
+        fs::write(s.pending_file(), "snapshot=/x\n").unwrap();
+        assert!(read_pending_strict(&s).is_err());
+        assert!(apply(&s, &["network.lan.ipaddr=192.168.2.1".into()]).is_err());
+        fs::remove_file(s.pending_file()).unwrap();
+        let snap = snapshot(&s, "t").unwrap();
+        fs::write(snap.join("MANIFEST"),
+            "present network 644\npresent ../../etc/shadow 644\n").unwrap();
+        assert!(restore(&s, &snap).is_err());
+        fs::write(snap.join("MANIFEST"), "present network 7777\n").unwrap();
+        assert!(restore(&s, &snap).is_err()); // missing wireless entry
+    }
+    #[test]
+    fn fix091_fwd_router_and_static_overlap_and_lease_dup() {
+        let (s, _root) = stage8_settings("cross091");
+        // Forward to router itself refused.
+        assert!(parse_apply_body_settings(&s,
+            "fwd_name=x&fwd_src_dport=8081&fwd_dest_ip=192.168.1.1\
+             &fwd_dest_port=8081&fwd_proto=tcp").is_err());
+        // Static WAN overlapping LAN refused.
+        assert!(parse_apply_body_settings(&s,
+            "wan_ip=192.168.1.10&wan_netmask=255.255.255.0\
+             &wan_gateway=192.168.1.254").is_err());
+        // wan_ip == gateway refused.
+        assert!(parse_apply_body_settings(&s,
+            "wan_ip=203.0.113.10&wan_netmask=255.255.255.0\
+             &wan_gateway=203.0.113.10").is_err());
+        // Lease duplicate MAC/IP and outside subnet.
+        fs::write(s.config_dir.join("dhcp"),
+            "config dhcp 'lan'\n option start '100'\n option limit '150'\n\
+             config host 'host_old'\n option name 'old'\n\
+             option mac 'aa:bb:cc:dd:ee:ff'\n option ip '192.168.1.50'\n")
+            .unwrap();
+        assert!(parse_apply_body_settings(&s,
+            "lease_name=new&lease_mac=aa:bb:cc:dd:ee:ff\
+             &lease_ip=192.168.1.51").is_err());
+        assert!(parse_apply_body_settings(&s,
+            "lease_name=new&lease_mac=aa:bb:cc:dd:ee:01\
+             &lease_ip=192.168.1.50").is_err());
+        assert!(parse_apply_body_settings(&s,
+            "lease_name=new&lease_mac=aa:bb:cc:dd:ee:01\
+             &lease_ip=192.168.2.50").is_err());
+        assert!(parse_apply_body_settings(&s,
+            "lease_name=new&lease_mac=aa:bb:cc:dd:ee:01\
+             &lease_ip=192.168.1.51").is_ok());
+    }
+    #[test]
+    fn fix091_wifi_device_band() {
+        let (s, _root) = stage8_settings("wifi091");
+        fs::write(s.config_dir.join("wireless"),
+            "config wifi-device 'radio0'\n option channel '6'\n\
+             config wifi-device 'radio1'\n option channel '36'\n\
+             config wifi-iface\n option device 'radio0'\n option ssid 'a'\n\
+             config wifi-iface\n option device 'radio1'\n option ssid 'b'\n")
+            .unwrap();
+        let c = parse_apply_body_settings(&s,
+            "wifi_device=1&wifi_channel=44&ssid=FiveG").unwrap();
+        assert!(c.contains(
+            &"wireless.@wifi-device[1].channel=44".to_string()), "{c:?}");
+        assert!(c.contains(
+            &"wireless.@wifi-iface[1].ssid=FiveG".to_string()), "{c:?}");
+        // 2.4G channel on 5G radio refused and vice versa.
+        assert!(parse_apply_body_settings(&s,
+            "wifi_device=1&wifi_channel=6").is_err());
+        assert!(parse_apply_body_settings(&s,
+            "wifi_device=0&wifi_channel=36").is_err());
+        assert!(parse_apply_body_settings(&s,
+            "wifi_device=2&wifi_channel=6").is_err());
+    }
+    #[test]
+    fn fix091_warp_forwarding_disable_and_dns_save_restore() {
+        let (s, _root) = stage8_settings("warp091");
+        fs::write(s.config_dir.join("firewall"),
+            "config zone\n option name 'lan'\n\
+             config zone\n option name 'wan'\n\
+             config zone\n option name 'guest'\n\
+             config forwarding 'lan_wan'\n option src 'lan'\n\
+             option dest 'wan'\n").unwrap();
+        fs::write(s.config_dir.join("dhcp"),
+            "config dhcp 'lan'\n option start '100'\n option limit '150'\n\
+             list dhcp_option '3,192.168.1.1'\n\
+             config dnsmasq\n list server '9.9.9.9'\n").unwrap();
+        fs::write(s.config_dir.join("network"), format!(
+            "config interface 'lan'\n option ipaddr '192.168.1.1'\n\
+             option netmask '255.255.255.0'\n\
+             config interface 'warp'\n option proto 'wireguard'\n\
+             option private_key '{WARP_PUB}'\n option disabled '1'\n\
+             list addresses '172.16.0.2/32'\n list dns '1.0.0.1'\n\
+             config wireguard_warp 'warp_peer'\n\
+             option public_key '{WARP_PUB}'\n\
+             option endpoint_host 'engage.cloudflareclient.com'\n\
+             option endpoint_port '2408'\n")).unwrap();
+        let on = parse_apply_body_settings(&s, "warp_enabled=1").unwrap();
+        assert!(on.contains(&"firewall.lan_wan.enabled=0".to_string()),
+            "{on:?}");
+        assert!(on.contains(&"firewall.warp_fwd.enabled=1".to_string()));
+        assert!(on.iter().any(|x| x.contains("warp_zoneblock0.src=guest")),
+            "{on:?}");
+        assert!(on.contains(
+            &"!addlist dhcp.warp_saved.dhcp_option=3,192.168.1.1".to_string()),
+            "{on:?}");
+        assert!(on.contains(
+            &"!addlist dhcp.warp_saved.server=9.9.9.9".to_string()));
+        assert!(on.contains(&"dhcp.lan.ra_dns=0".to_string()));
+        // Existing DNS (1.0.0.1) preserved on toggle-on.
+        assert!(on.contains(
+            &"!addlist dhcp.lan.dhcp_option=6,1.0.0.1".to_string()), "{on:?}");
+        // Disable restores forwarding + saved DNS.
+        fs::write(s.config_dir.join("dhcp"),
+            "config dhcp 'lan'\n option start '100'\n option limit '150'\n\
+             list dhcp_option '6,1.0.0.1'\n\
+             config dnsmasq\n option noresolv '1'\n\
+             config owrt_saved 'warp_saved'\n\
+             list dhcp_option '3,192.168.1.1'\n list server '9.9.9.9'\n")
+            .unwrap();
+        let off = parse_apply_body_settings(&s, "warp_enabled=0").unwrap();
+        assert!(off.contains(&"firewall.lan_wan.enabled=1".to_string()),
+            "{off:?}");
+        assert!(off.contains(
+            &"!addlist dhcp.lan.dhcp_option=3,192.168.1.1".to_string()),
+            "{off:?}");
+        assert!(off.contains(
+            &"!addlist dhcp.@dnsmasq[0].server=9.9.9.9".to_string()));
+    }
+    #[test]
+    fn fix091_download_token_single_use_and_expiry() {
+        let (s, _root) = stage8_settings("dltok091");
+        let dir = ensure_backups_dir(&s).unwrap();
+        fs::write(dir.join("backup-123.tar.gz"), "x").unwrap();
+        let tok = issue_download_token(&s, "backup-123.tar.gz").unwrap();
+        assert!(consume_download_token(&s, "backup-123.tar.gz", &tok).is_ok());
+        // Reuse refused.
+        assert!(consume_download_token(&s, "backup-123.tar.gz", &tok).is_err());
+        // Expired refused.
+        let tok2 = issue_download_token(&s, "backup-123.tar.gz").unwrap();
+        let path = s.state_dir.join("download.token");
+        let text = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines[1] = "1";
+        fs::write(&path, lines.join("\n")).unwrap();
+        assert!(consume_download_token(&s, "backup-123.tar.gz", &tok2).is_err());
+        // Permissions.
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700);
+    }
+    #[test]
+    fn fix091_service_disable_critical_and_auto_recover() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = stage8_settings("svc091");
+        assert!(service_action(&s, "service=dropbear&action=disable").is_err());
+        assert!(service_action(&s, "service=network&action=disable").is_err());
+        assert!(service_action(&s, "service=firewall&action=disable").is_err());
+        assert!(service_action(&s, "service=cron&action=stop&bogus=1").is_err());
+        let init = root.join("init.d");
+        fs::create_dir_all(&init).unwrap();
+        let log = root.join("svc.log");
+        fs::write(init.join("dnsmasq"), format!(
+            "#!/bin/sh\necho \"$1\" >> {}\nexit 0\n", log.display())).unwrap();
+        fs::set_permissions(init.join("dnsmasq"),
+            fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_INIT_DIR", init.display().to_string());
+        env::set_var("OWRT_CTRL_SERVICE_RECOVER_S", "1");
+        let j = service_action(&s, "service=dnsmasq&action=stop").unwrap();
+        assert!(j.contains("auto_recover_seconds"), "{j}");
+        // Wait for auto-recovery start.
+        let mut recovered = false;
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(200));
+            if fs::read_to_string(&log).unwrap_or_default()
+                .lines().any(|l| l == "start") { recovered = true; break; }
+        }
+        assert!(recovered, "dnsmasq not auto-recovered");
+        // confirm_stop prevents recovery.
+        fs::write(&log, "").unwrap();
+        service_action(&s, "service=dnsmasq&action=stop").unwrap();
+        service_action(&s, "service=dnsmasq&action=confirm_stop").unwrap();
+        thread::sleep(Duration::from_millis(1600));
+        assert!(!fs::read_to_string(&log).unwrap_or_default()
+            .lines().any(|l| l == "start"));
+        env::remove_var("OWRT_CTRL_INIT_DIR");
+        env::remove_var("OWRT_CTRL_SERVICE_RECOVER_S");
+    }
+    #[test]
+    fn fix091_restore_timeout_rolls_back() {
+        let _g = ENV_LOCK.lock().unwrap();
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
+        let (mut s, root) = stage8_settings("restore091");
+        s.timeout_s = 0;
+        let fake = root.join("fake-sysupgrade");
+        fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_SYSUPGRADE", fake.display().to_string());
+        let staging = root.join("staging/etc/config");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("network"),
+            "config interface 'lan'\n option ipaddr '10.9.9.1'\n").unwrap();
+        let dir = ensure_backups_dir(&s).unwrap();
+        let archive = dir.join("backup-777.tar.gz");
+        assert!(Command::new("tar")
+            .args(["-czf", &archive.display().to_string(), "-C",
+                   &root.join("staging").display().to_string(),
+                   "etc/config/network"]).status().unwrap().success());
+        let before = fs::read_to_string(s.config_dir.join("network")).unwrap();
+        restore_backup(&s, "name=backup-777.tar.gz&confirm=yes").unwrap();
+        let p = read_pending(&s).unwrap();
+        let msg = watchdog(&s, &p.token, |_| {}).unwrap();
+        assert!(msg.contains("timeout"), "{msg}");
+        assert_eq!(fs::read_to_string(s.config_dir.join("network")).unwrap(),
+            before);
+        env::remove_var("OWRT_CTRL_SYSUPGRADE");
+        env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
+    }
+    #[test]
+    fn fix091_tar_verbose_validation() {
+        let ok = "-rw-r--r-- root/root 100 2026-01-01 00:00 etc/config/network\n";
+        assert!(validate_tar_listing(ok, true).is_ok());
+        let link = "lrwxrwxrwx root/root 0 2026-01-01 00:00 etc/config/x -> /etc\n\
+                    -rw-r--r-- root/root 1 2026-01-01 00:00 etc/config/network\n";
+        assert!(validate_tar_listing(link, true).is_err());
+        let evil = "-rw-r--r-- root/root 1 2026-01-01 00:00 etc/init.d/evil\n\
+                    -rw-r--r-- root/root 1 2026-01-01 00:00 etc/config/network\n";
+        assert!(validate_tar_listing(evil, true).is_err());
+        let suid = "-rwsr-xr-x root/root 1 2026-01-01 00:00 etc/config/network\n";
+        assert!(validate_tar_listing(suid, true).is_err());
+    }
+    #[test]
+    fn fix091_auth_rate_limit_and_panel() {
+        let ip = "203.0.113.99";
+        for _ in 0..5 { auth_rate_record(ip, false); }
+        assert!(!auth_rate_check(ip));
+        auth_rate_record(ip, true);
+        assert!(auth_rate_check(ip));
+        assert!(!PANEL_HTML.to_ascii_lowercase().contains("luci"));
+        assert!(PANEL_HTML.contains("sessionStorage"));
+        assert!(!PANEL_HTML.contains("localStorage"));
+        assert!(PANEL_HTML.contains("f_wifi_device"));
+    }
+    #[test]
+    fn fix091_http_integration() {
+        let (s, _root) = temp_settings("http091");
+        let run_req = |req: &str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let s2 = s.clone();
+            let th = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handle_http(&s2, stream);
+            });
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            th.join().unwrap();
+            out
+        };
+        let r = run_req("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(r.contains("200 OK"), "{r}");
+        assert!(r.contains("X-Frame-Options: DENY"), "{r}");
+        assert!(r.contains("frame-ancestors 'none'"), "{r}");
+        // No token -> 401 with security headers.
+        let r = run_req("GET /api/system HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(r.contains("401"), "{r}");
+        // Duplicate header -> 400.
+        let r = run_req("GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n");
+        assert!(r.contains("400"), "{r}");
+        // Truncated body -> 400, handler must not execute.
+        let r = run_req("POST /api/confirm HTTP/1.1\r\nHost: x\r\n\
+                         Content-Length: 10\r\n\r\nab");
+        assert!(r.contains("400"), "{r}");
+        // Bad content-length -> 400.
+        let r = run_req("POST /api/confirm HTTP/1.1\r\nHost: x\r\n\
+                         Content-Length: abc\r\n\r\n");
+        assert!(r.contains("400"), "{r}");
+    }
+    #[test]
+    fn fix091_handshake_stale_and_genkey_enabled() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = stage8_settings("hs091");
+        let wg = root.join("wg");
+        fs::write(&wg, "#!/bin/sh\necho 'peerkey 1700000000'\n").unwrap();
+        fs::set_permissions(&wg, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("OWRT_CTRL_WG_CMD", wg.display().to_string());
+        env::set_var("OWRT_CTRL_WARP_WAIT_S", "0");
+        // Stale handshake (before enable time) refused.
+        assert!(!warp_handshake_check(1800000000, None).0);
+        assert!(warp_handshake_check(1600000000, None).0);
+        // Peer mismatch refused.
+        assert!(!warp_handshake_check(0, Some("otherpeer")).0);
+        env::remove_var("OWRT_CTRL_WG_CMD");
+        env::remove_var("OWRT_CTRL_WARP_WAIT_S");
+        // Genkey while enabled refused.
+        fs::write(s.config_dir.join("network"), format!(
+            "config interface 'warp'\n option proto 'wireguard'\n\
+             option private_key '{WARP_PUB}'\n option disabled '0'\n"))
+            .unwrap();
+        assert!(warp_genkey(&s, "confirm=yes").is_err());
     }
 
 }

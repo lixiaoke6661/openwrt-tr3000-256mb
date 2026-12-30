@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# RustRouter stage 9 0.9.0 (LuCI removed, WARP switch): owrt-ctrl, Rust control plane beside the official
+# RustRouter stage 9 fix 0.9.1 (thorough-fix pass over 0.9.0): owrt-ctrl, Rust control plane beside the official
 # OpenWrt/ImmortalWrt base for Cudy TR3000 256MB v1 (512MB+256MB,
 # profile cudy_tr3000-256mb-v1). Kernel/drivers/procd/netifd/hostapd/
 # fw4/dnsmasq/ubus/sysupgrade stay official; Rust only orchestrates via
@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=owrt-ctrl
-PKG_VERSION:=0.9.0
+PKG_VERSION:=0.9.1
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_LICENSE_FILES:=LICENSE
@@ -28,7 +28,7 @@ RUST_PREFER_DYNAMIC:=0
 define Package/owrt-ctrl
   SECTION:=utils
   CATEGORY:=Utilities
-  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 9)
+  TITLE:=RustRouter owrt-ctrl control plane for TR3000 (stage 9 fix)
   URL:=https://github.com/lixiaoke6661/openwrt-tr3000-256mb
   DEPENDS:=$(RUST_PKG_DEPENDS) +wireguard-tools +kmod-wireguard
 endef
@@ -52,13 +52,20 @@ define Package/owrt-ctrl/description
   :8081 is the only web UI (dropbear SSH fallback), and adds a
   Cloudflare WARP switch on native WireGuard (whitelist field
   import, on-router genkey, kill switch, handshake health).
+  0.9.1 thorough-fix: transactional restore, service auto-
+  recovery, one-time backup download tokens, kill-switch double
+  insurance, strict unknown-key rejection, 401 rate limiting.
   Does not replace netifd/hostapd/fw4/dnsmasq.
 endef
 
 define Package/owrt-ctrl/conffiles
 /etc/config/owrt-ctrl
 /etc/owrt-ctrl/token
+/etc/owrt-ctrl/upgrade.marker
 endef
+# Note: snapshots/backups/pending under /etc/owrt-ctrl are NOT
+# retained across sysupgrade keep-config (documented residual);
+# crontabs are retained by sysupgrade defaults.
 
 # Local source tree (package/owrt-ctrl/src = copy of repo rust/).
 # No PKG_SOURCE download: source is in-repo and reviewable.
