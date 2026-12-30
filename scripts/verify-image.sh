@@ -4,8 +4,9 @@
 #   ROOTFS_DIR (build job): staging rootfs; readelf NEEDED of
 #     usr/sbin/owrt-ctrl is checked and recorded to IMAGE_DIR/needed.txt.
 #   ROOTFS_DIR may also be the out/rootfs-check subset copied by the
-#     build job (usr/sbin/owrt-ctrl + etc/init.d/owrt-ctrl +
-#     etc/config/owrt-ctrl, no lib/): image-verify re-runs the same
+#     build job (usr/sbin/owrt-ctrl + etc/init.d/{owrt-ctrl,dropbear} +
+#     etc/config/owrt-ctrl + dereferenced etc/rc.d/S* entries, no lib/):
+#     image-verify re-runs the same
 #     NEEDED assertions on the real binary instead of trusting
 #     needed.txt alone.
 #   Without ROOTFS_DIR: IMAGE_DIR/needed.txt recorded at build time
@@ -46,10 +47,19 @@ if [ -n "$ROOTFS" ]; then
   [ -x "$ROOTFS/etc/init.d/owrt-ctrl" ] || { echo "FAIL: etc/init.d/owrt-ctrl missing in rootfs"; exit 1; }
   [ -f "$ROOTFS/etc/config/owrt-ctrl" ] || { echo "FAIL: etc/config/owrt-ctrl missing in rootfs"; exit 1; }
   if [ -d "$ROOTFS/etc/rc.d" ]; then
-    ls "$ROOTFS/etc/rc.d"/S*dropbear >/dev/null 2>&1 \
-      || { echo "FAIL: dropbear not enabled (no rc.d S*dropbear)"; exit 1; }
-    ls "$ROOTFS/etc/rc.d"/S*owrt-ctrl >/dev/null 2>&1 \
-      || { echo "FAIL: owrt-ctrl not enabled (no rc.d S*owrt-ctrl)"; exit 1; }
+    # Require an S* entry whose target exists: a dangling symlink
+    # (run #49 rootfs-check S19dropbear -> ../init.d/dropbear with
+    # no dropbear init script in the subset) is dropped by
+    # upload-artifact and must not count as enabled.
+    for svc in dropbear owrt-ctrl; do
+      found=""
+      for f in "$ROOTFS/etc/rc.d"/S*"$svc"; do
+        [ -e "$f" ] && found="$f"
+      done
+      [ -n "$found" ] \
+        || { echo "FAIL: $svc not enabled (no rc.d S*$svc with existing target)"; ls -la "$ROOTFS/etc/rc.d" || true; exit 1; }
+      echo "OK rc.d $found"
+    done
   fi
   # base-files always creates an empty /www skeleton dir, so www
   # itself is not LuCI residue; any file under it is.

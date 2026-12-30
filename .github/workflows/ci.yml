@@ -202,11 +202,24 @@ jobs:
           cp "$rootfs/usr/sbin/owrt-ctrl" out/rootfs-check/usr/sbin/owrt-ctrl
           cp "$rootfs/etc/init.d/owrt-ctrl" out/rootfs-check/etc/init.d/owrt-ctrl
           cp "$rootfs/etc/config/owrt-ctrl" out/rootfs-check/etc/config/owrt-ctrl
+          cp "$rootfs/etc/init.d/dropbear" out/rootfs-check/etc/init.d/dropbear
           mkdir -p out/rootfs-check/etc/rc.d
-          cp -a "$rootfs/etc/rc.d"/S*dropbear "$rootfs/etc/rc.d"/S*owrt-ctrl out/rootfs-check/etc/rc.d/ 2>/dev/null || true
-          ls out/rootfs-check/etc/rc.d/
+          # Dereference rc.d symlinks (cp -L, not cp -a): in run #49
+          # S19dropbear -> ../init.d/dropbear dangled in the subset
+          # (no dropbear init script copied) and upload-artifact
+          # dropped it, failing image-verify. Regular files survive
+          # the artifact round-trip; no || true masking.
+          cp -L "$rootfs/etc/rc.d"/S*dropbear "$rootfs/etc/rc.d"/S*owrt-ctrl out/rootfs-check/etc/rc.d/
+          ls -la out/rootfs-check/etc/rc.d/
+          for f in out/rootfs-check/etc/rc.d/S*dropbear out/rootfs-check/etc/rc.d/S*owrt-ctrl; do
+            [ -f "$f" ] || { echo "FAIL rootfs-check rc.d entry missing/not regular file: $f"; exit 1; }
+          done
           grep -i "RUST_PREFER_DYNAMIC" out/config.buildinfo || echo "note: CONFIG_RUST_PREFER_DYNAMIC absent in config.buildinfo"
           sh scripts/verify-image.sh out "$rootfs"
+          # Also verify the exact subset image-verify will download,
+          # so subset gaps fail here instead of after upload.
+          sh scripts/verify-image.sh out out/rootfs-check
+          find out/rootfs-check -type f | sort
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: firmware-cudy_tr3000-256mb-v1
@@ -244,6 +257,8 @@ jobs:
           set -eu
           gh run download "${{ github.run_id }}" -n firmware-cudy_tr3000-256mb-v1 -D out
           ls -lh out/
+          find out/rootfs-check | sort
+          ls -la out/rootfs-check/etc/rc.d/
           sh scripts/verify-image.sh out out/rootfs-check
 
   release:
