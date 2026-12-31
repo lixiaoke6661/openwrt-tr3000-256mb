@@ -1,5 +1,5 @@
 #!/bin/sh
-# Hard assertions for RustRouter stage 9 fix 0.9.1 image. Missing artifact = failure.
+# Hard assertions for RustRouter stage 9 fix2 0.9.2 image. Missing artifact = failure.
 # Usage: verify-image.sh IMAGE_DIR [ROOTFS_DIR]
 #   ROOTFS_DIR (build job): staging rootfs; readelf NEEDED of
 #     usr/sbin/owrt-ctrl is checked and recorded to IMAGE_DIR/needed.txt.

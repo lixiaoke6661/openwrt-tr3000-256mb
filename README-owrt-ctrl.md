@@ -1,4 +1,4 @@
-# owrt-ctrl 0.9.1 (RustRouter, Cudy TR3000 256MB v1)
+# owrt-ctrl 0.9.2 (RustRouter, Cudy TR3000 256MB v1)
 
 Single std-only Rust binary beside the official OpenWrt/ImmortalWrt
 base (kernel/drivers/procd/netifd/hostapd/fw4/dnsmasq/ubus/
@@ -17,5 +17,8 @@ trusted LAN only) after LuCI removal; dropbear SSH is the fallback.
   /etc/owrt-ctrl/token (0600, kept across sysupgrade); rotate via
   panel or POST /api/token/rotate.
 
-See README-stage9fix.md for the 0.9.1 fix list and residuals, and
+0.9.2 fixes only the reboot-marker residue and CLI reboot thread
+lifecycle found after 0.9.1 (see README-stage9fix2.md in the
+integration package). See README-stage9fix.md for the 0.9.1 fix
+list and residuals, and
 earlier README-stage*.md for history.

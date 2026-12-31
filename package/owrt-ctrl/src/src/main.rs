@@ -79,6 +79,11 @@
 //! (+ download, filename whitelist), /api/restore (tar entry
 //! validation, pre-restore snapshot, no pending) and /api/cron
 //! (preset daily-reboot toggle only, no arbitrary crontab).
+//! Stage 9 fix2 (0.9.2) fixes only the reboot-marker residue and the
+//! CLI reboot thread lifecycle found after 0.9.1 (see
+//! README-stage9fix2.md): reboot.pending records boot_id and is
+//! cleared across boots by boot-recover, legacy/corrupt markers are
+//! cleared with a log line, and CLI reboot runs synchronously.
 //! Stage 9 fix (0.9.1) is a thorough-fix pass over 0.9.0 (see README-stage9fix.md). Stage 9 (0.9.0) removes LuCI/uhttpd from the image (this panel
 //! on :8081 is the only web UI; dropbear SSH stays as fallback)
 //! and adds a Cloudflare WARP switch on native WireGuard:
@@ -1123,7 +1128,15 @@ fn apply_locked(s: &Settings, changes: &[String]) -> Result<Pending, String> {
     if !matches!(marker_state(s), MarkerState::Absent) {
         return Err("upgrade in progress (marker present); config writes refused".into());
     }
-    if s.state_dir.join("reboot.pending").exists() {
+    // 0.9.2: a reboot marker from a previous boot (or a legacy /
+    // corrupt one) must not refuse writes forever; clear it under
+    // the state lock. A same-boot marker (delay window) stays and
+    // still refuses. Clear failure is logged, never hidden: the
+    // existence check below then refuses as before.
+    if let Err(e) = clear_stale_reboot_marker(s) {
+        eprintln!("owrt-ctrl: reboot marker check before apply: {e}");
+    }
+    if reboot_marker(s).exists() {
         return Err("reboot in progress; config writes refused".into());
     }
     // Validate every change targets a snapshotted config (A7).
@@ -1367,6 +1380,12 @@ fn boot_recover(s: &Settings) -> Result<Option<String>, String> {
     if let Err(e) = clear_stale_marker(s) {
         eprintln!("owrt-ctrl: upgrade marker check at boot: {e}");
     }
+    // 0.9.2: same for the reboot marker. Failure (e.g. boot_id
+    // unreadable, delete failed) is logged and must not block
+    // pending rollback; the marker then keeps refusing writes.
+    if let Err(e) = clear_stale_reboot_marker(s) {
+        eprintln!("owrt-ctrl: reboot marker check at boot: {e}");
+    }
     prune_backups(s, 3, None);
     let p = match read_pending_strict(s) {
         Ok(Some(p)) => p,
@@ -1510,7 +1529,7 @@ fn status_json(s: &Settings) -> String {
     };
     let boot_error = BOOT_ERROR.lock().ok()
         .and_then(|g| g.clone());
-    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"version\":\"0.9.1\",\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"boot_error\":{},\"upgrade\":{}}}",
+    format!("{{\"service\":\"owrt-ctrl\",\"stage\":9,\"version\":\"0.9.2\",\"healthy\":{},\"health\":\"{}\",\"pending\":{},\"boot_error\":{},\"upgrade\":{}}}",
         ok, esc(&why), pending, jstr(boot_error.as_deref()),
         upgrade_json(s))
 }
@@ -1618,7 +1637,7 @@ fn system_json(s: &Settings) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"service\":\"owrt-ctrl\",\"stage\":9,\"version\":\"0.9.1\",\"uptime_seconds\":{},\
+        "{{\"service\":\"owrt-ctrl\",\"stage\":9,\"version\":\"0.9.2\",\"uptime_seconds\":{},\
          \"loadavg\":{load_json},\
          \"memory\":{{\"total_kb\":{},\"free_kb\":{},\"available_kb\":{}}},\
          \"disk\":{disk_json},\"interfaces\":[{ifaces_json}],\
@@ -4428,41 +4447,148 @@ fn service_action(s: &Settings, body: &str) -> Result<String, String> {
     Ok(format!("{{\"service\":\"{}\",\"action\":\"{}\",\"done\":true{note}}}",
                esc(&name), esc(&action)))
 }
+/// Reboot-pending marker (0.9.2). Content is "boot_id=<id>" so a
+/// marker left by a successful reboot is recognisable as previous-
+/// boot residue and cleared at boot; the pre-0.9.2 fixed content
+/// "1" is legacy. The marker only guards the reboot delay window,
+/// it protects no irreversible operation.
+fn reboot_marker(s: &Settings) -> PathBuf { s.state_dir.join("reboot.pending") }
+enum RebootMarker { Absent, Legacy, Boot(String), Corrupt(String) }
+fn valid_boot_id_value(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 128
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+fn reboot_marker_state(s: &Settings) -> RebootMarker {
+    let text = match fs::read_to_string(reboot_marker(s)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return RebootMarker::Absent;
+        }
+        Err(e) => return RebootMarker::Corrupt(format!("unreadable: {e}")),
+    };
+    if text.trim() == "1" { return RebootMarker::Legacy; }
+    // Strict: exactly one "boot_id=<id>" line, optional final newline.
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    if let Some(v) = body.strip_prefix("boot_id=") {
+        if valid_boot_id_value(v) { return RebootMarker::Boot(v.to_string()); }
+    }
+    RebootMarker::Corrupt(format!("unrecognised content ({} bytes)", text.len()))
+}
+/// Remove the marker and log the outcome. Err means the marker may
+/// still exist; callers must not pretend it was cleared.
+fn remove_reboot_marker(s: &Settings, why: &str) -> Result<bool, String> {
+    match fs::remove_file(reboot_marker(s)) {
+        Ok(()) => {
+            sync_dir(&s.state_dir)
+                .map_err(|e| format!("sync after removing reboot marker: {e}"))?;
+            eprintln!("owrt-ctrl: cleared reboot marker ({why})");
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            let msg = format!("remove reboot marker ({why}): {e}");
+            eprintln!("owrt-ctrl: {msg}");
+            Err(msg)
+        }
+    }
+}
+/// Caller must hold the state lock. Clears a reboot marker that
+/// cannot belong to a reboot still in flight in this boot:
+/// previous-boot, legacy "1", or corrupt content (atomic_write
+/// cannot produce torn content, so corrupt means tampering or fs
+/// damage; keeping it would refuse writes forever, while the
+/// marker guards only the delay window). A same-boot marker is
+/// kept. Unreadable current boot_id is an error, never treated as
+/// cross-boot evidence: a valid-format marker is then kept.
+/// Idempotent: absent marker is Ok(false).
+fn clear_stale_reboot_marker(s: &Settings) -> Result<bool, String> {
+    match reboot_marker_state(s) {
+        RebootMarker::Absent => Ok(false),
+        RebootMarker::Legacy => remove_reboot_marker(s, "legacy pre-0.9.2 marker"),
+        RebootMarker::Corrupt(why) => {
+            eprintln!("owrt-ctrl: corrupt reboot marker ({why}); clearing");
+            remove_reboot_marker(s, "corrupt marker")
+        }
+        RebootMarker::Boot(marked) => {
+            let current = boot_id()
+                .ok_or("boot_id unreadable; refusing to judge reboot marker")?;
+            if marked == current { return Ok(false); }
+            remove_reboot_marker(s,
+                &format!("previous boot {marked} != {current}"))
+        }
+    }
+}
+/// Run the reboot command now. On failure the marker is removed
+/// (pre-0.9.2 behaviour) so writes are not refused for a reboot
+/// that never happened; removal failure is reported, not hidden.
+/// On success the marker stays until the next boot clears it.
+fn execute_reboot(s: &Settings, cmd: &str) -> Result<(), String> {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    let ok = !parts.is_empty() && run_cmd(parts[0], &parts[1..]).is_ok();
+    if ok { return Ok(()); }
+    eprintln!("owrt-ctrl: reboot command failed");
+    match remove_reboot_marker(s, "reboot command failed") {
+        Ok(_) => Err("reboot command failed; marker removed".into()),
+        Err(e) => Err(format!("reboot command failed; {e}")),
+    }
+}
 /// POST /api/reboot: explicit confirm, no pending, no upgrade
 /// marker. A reboot-pending marker blocks new write transactions
-/// during the delay window (F9).
+/// during the delay window (F9). Panel path is async (serve is
+/// resident); CLI path is synchronous so the process cannot exit
+/// before the delayed command runs (0.9.2).
 fn reboot_action(s: &Settings, body: &str) -> Result<String, String> {
+    reboot_action_mode(s, body, false)
+}
+fn reboot_action_mode(s: &Settings, body: &str, sync: bool)
+    -> Result<String, String> {
     let fields = parse_form(body)?;
     form_reject_unknown(&fields, &["confirm"])?;
     if form_get(&fields, "confirm") != Some("yes") {
         return Err("reboot needs confirm=yes".into());
     }
-    let _guard = lock_state(s)?;
+    let guard = lock_state(s)?;
     if read_pending_strict(s)?.is_some() {
         return Err("a config transaction is pending; confirm or rollback before reboot".into());
     }
     if !matches!(marker_state(s), MarkerState::Absent) {
         return Err("upgrade marker present; refusing reboot".into());
     }
+    // Clear previous-boot/legacy/corrupt residue first; a marker
+    // that remains is same-boot (or unjudgeable): a reboot is
+    // already in flight, refuse a second one.
+    if let Err(e) = clear_stale_reboot_marker(s) {
+        eprintln!("owrt-ctrl: reboot marker check before reboot: {e}");
+    }
+    if reboot_marker(s).exists() {
+        return Err("reboot already in progress; refusing another".into());
+    }
+    let boot = boot_id()
+        .ok_or("boot_id unreadable; refusing reboot")?;
+    if !valid_boot_id_value(&boot) {
+        return Err("boot_id malformed; refusing reboot".into());
+    }
     let delay: u64 = env::var("OWRT_CTRL_REBOOT_DELAY_S").ok()
         .and_then(|v| v.parse::<u64>().ok()).unwrap_or(2).clamp(0, 60);
     let cmd = env::var("OWRT_CTRL_REBOOT_CMD")
         .unwrap_or_else(|_| "reboot".into());
-    // Marker checked by apply via pending-like guard file; removed
-    // if the reboot command fails to run.
-    let marker = s.state_dir.join("reboot.pending");
-    atomic_write(&marker, b"1", 0o600)?;
-    thread::spawn(move || {
+    atomic_write(&reboot_marker(s), format!("boot_id={boot}\n").as_bytes(), 0o600)?;
+    // Release the lock before the delay: the marker (same boot)
+    // is what refuses apply during the window, not the lock.
+    drop(guard);
+    if sync {
         thread::sleep(Duration::from_secs(delay));
-        let parts: Vec<&str> = cmd.split_whitespace().collect();
-        let ok = !parts.is_empty()
-            && run_cmd(parts[0], &parts[1..]).is_ok();
-        if !ok {
-            eprintln!("owrt-ctrl: reboot command failed");
-            let _ = fs::remove_file(&marker);
-        }
-    });
-    Ok(format!("{{\"rebooting\":true,\"delay_seconds\":{delay}}}"))
+        execute_reboot(s, &cmd)?;
+        Ok(format!(
+            "{{\"rebooting\":true,\"delay_seconds\":{delay},\"executed\":true}}"))
+    } else {
+        let s2 = s.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(delay));
+            let _ = execute_reboot(&s2, &cmd);
+        });
+        Ok(format!("{{\"rebooting\":true,\"delay_seconds\":{delay}}}"))
+    }
 }
 fn ensure_backups_dir(s: &Settings) -> Result<PathBuf, String> {
     ensure_state_dir(s)?;
@@ -4837,7 +4963,7 @@ fn cron_set(s: &Settings, body: &str) -> Result<String, String> {
 const PANEL_HTML: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>owrt-ctrl 状态面板（0.9.1）</title>
+<title>owrt-ctrl 状态面板（0.9.2）</title>
 <style>
 :root{--bg:#f4f6f8;--card:#fff;--text:#1a1d21;--muted:#6b7280;--border:#e2e6ea;
 --accent:#16794c;--accent-text:#fff;--danger:#b3261e;--warn:#9a6a00;--ok:#16794c;
@@ -4887,7 +5013,7 @@ background:var(--card);border-radius:14px;padding:12px 16px;margin:0 0 12px;box-
 </style></head>
 <body><div class="wrap">
 <header><span class="dot" id="health_dot"></span>
-<h1>owrt-ctrl 状态面板</h1><span class="sub">0.9.1 · 唯一管理面板 + WARP 开关 + 系统面 + 网络写（仅可信 LAN 使用，明文 HTTP 无 TLS）</span></header>
+<h1>owrt-ctrl 状态面板</h1><span class="sub">0.9.2 · 唯一管理面板 + WARP 开关 + 系统面 + 网络写（仅可信 LAN 使用，明文 HTTP 无 TLS）</span></header>
 <div id="pending_box" style="display:none">
 <p class="warn" id="pending_text" style="margin:0"></p>
 <button id="btn_confirm">确认保留</button>
@@ -6027,7 +6153,9 @@ fn main() {
         }
         "reboot" => {
             if args[1..].iter().any(|a| a == "--yes") {
-                reboot_action(&s, "confirm=yes")
+                // Synchronous: a CLI process must not exit before
+                // the delayed reboot command has actually run.
+                reboot_action_mode(&s, "confirm=yes", true)
             } else {
                 Err("reboot needs --yes".into())
             }
@@ -6997,7 +7125,7 @@ mod tests {
         assert!(PANEL_HTML.contains("prefers-color-scheme"));
         assert!(PANEL_HTML.contains("createElement"));
         assert!(!PANEL_HTML.contains("innerHTML"));
-        assert!(PANEL_HTML.contains("0.9.1"));
+        assert!(PANEL_HTML.contains("0.9.2"));
     }
     #[test]
     fn stage7_logs_query_and_lease_filter() {
@@ -7187,6 +7315,163 @@ mod tests {
         env::remove_var("OWRT_CTRL_REBOOT_DELAY_S");
         env::remove_var("OWRT_CTRL_HEALTH_SIMULATE");
     }
+    // ---- 0.9.2 reboot marker + CLI reboot regression tests ----
+    fn reboot_test_env(root: &Path, boot: &str) -> (PathBuf, PathBuf) {
+        let uptime_file = root.join("uptime");
+        let boot_file = root.join("boot_id");
+        fs::write(&uptime_file, "1000.0 0\n").unwrap();
+        fs::write(&boot_file, format!("{boot}\n")).unwrap();
+        env::set_var("OWRT_CTRL_UPTIME_FILE", &uptime_file);
+        env::set_var("OWRT_CTRL_BOOT_ID_FILE", &boot_file);
+        env::set_var("OWRT_CTRL_HEALTH_SIMULATE", "ok");
+        (uptime_file, boot_file)
+    }
+    fn reboot_test_env_clear() {
+        for k in ["OWRT_CTRL_UPTIME_FILE", "OWRT_CTRL_BOOT_ID_FILE",
+                  "OWRT_CTRL_HEALTH_SIMULATE", "OWRT_CTRL_REBOOT_CMD",
+                  "OWRT_CTRL_REBOOT_DELAY_S"] {
+            env::remove_var(k);
+        }
+    }
+    fn fake_reboot_cmd(root: &Path, sentinel: &Path) -> PathBuf {
+        let fake = root.join("fake-reboot");
+        fs::write(&fake, format!("#!/bin/sh\necho ran >> {}\nexit 0\n",
+            sentinel.display())).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        fake
+    }
+
+    #[test]
+    fn reboot_marker_cross_boot_legacy_corrupt_idempotent() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = temp_settings("rebootmarker");
+        let (_up, boot_file) = reboot_test_env(&root, "boot-A");
+        fs::create_dir_all(&s.state_dir).unwrap();
+        let marker = reboot_marker(&s);
+        // Same boot: kept, boot_recover repeat is safe.
+        fs::write(&marker, "boot_id=boot-A\n").unwrap();
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(marker.exists(), "same-boot marker must be kept");
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(marker.exists());
+        // Different boot: cleared, repeat with absent marker is safe.
+        fs::write(&boot_file, "boot-B\n").unwrap();
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(!marker.exists(), "previous-boot marker must be cleared");
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(!marker.exists());
+        // Legacy pre-0.9.2 fixed content "1": cleared.
+        fs::write(&marker, "1").unwrap();
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(!marker.exists(), "legacy marker must be cleared");
+        // Corrupt content: cleared, never a permanent deadlock.
+        for bad in ["garbage!!", "boot_id=boot-B\nextra=1\n",
+                    "boot_id=\n", "boot_id=has space\n", ""] {
+            fs::write(&marker, bad).unwrap();
+            assert!(boot_recover(&s).unwrap().is_none(), "bad={bad:?}");
+            assert!(!marker.exists(), "corrupt marker {bad:?} must be cleared");
+        }
+        // boot_id unreadable: valid marker kept, error surfaced,
+        // never treated as cross-boot evidence.
+        fs::write(&marker, "boot_id=boot-B\n").unwrap();
+        env::set_var("OWRT_CTRL_BOOT_ID_FILE", root.join("no-such-boot-id"));
+        assert!(clear_stale_reboot_marker(&s).is_err());
+        assert!(marker.exists(), "unjudgeable marker must be kept");
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(marker.exists());
+        env::set_var("OWRT_CTRL_BOOT_ID_FILE", &boot_file);
+        // Deletion failure: marker is a directory. Error is
+        // returned/logged, boot_recover does not pretend success
+        // and does not block, marker remains refusing writes.
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir_all(&marker).unwrap();
+        assert!(clear_stale_reboot_marker(&s).is_err());
+        assert!(marker.exists());
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(marker.exists(), "failed deletion must not fake success");
+        fs::remove_dir_all(&marker).unwrap();
+        reboot_test_env_clear();
+    }
+
+    #[test]
+    fn reboot_sync_cli_executes_delay_and_failure_clears() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = temp_settings("rebootsync");
+        let (_up, boot_file) = reboot_test_env(&root, "boot-A");
+        let sentinel = root.join("reboot-ran");
+        let fake = fake_reboot_cmd(&root, &sentinel);
+        env::set_var("OWRT_CTRL_REBOOT_CMD", fake.display().to_string());
+        env::set_var("OWRT_CTRL_REBOOT_DELAY_S", "1");
+        // CLI sync path: returns only after delay + command ran.
+        let start = std::time::Instant::now();
+        let j = reboot_action_mode(&s, "confirm=yes", true).unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(1),
+            "CLI reboot must wait out the delay: {:?}", start.elapsed());
+        assert!(j.contains("\"executed\":true"), "{j}");
+        assert!(sentinel.exists(), "fake reboot command must actually run");
+        // Success leaves a new-format marker for this boot.
+        let marker = reboot_marker(&s);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "boot_id=boot-A\n");
+        // Same boot: apply still refused.
+        assert!(apply(&s, &["network.lan.ipaddr=192.168.5.1".into()]).is_err());
+        // Simulated new boot: boot_recover clears, apply succeeds.
+        fs::write(&boot_file, "boot-B\n").unwrap();
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(!marker.exists());
+        apply(&s, &["network.lan.ipaddr=192.168.5.1".into()]).unwrap();
+        confirm(&s).unwrap();
+        // Command failure: Err (not fake success), marker removed.
+        env::set_var("OWRT_CTRL_REBOOT_CMD", "/bin/false");
+        env::set_var("OWRT_CTRL_REBOOT_DELAY_S", "0");
+        let err = reboot_action_mode(&s, "confirm=yes", true).unwrap_err();
+        assert!(err.contains("reboot command failed"), "{err}");
+        assert!(!marker.exists(), "failed reboot must remove marker");
+        // boot_id unreadable: reboot refused, no marker, cmd not run.
+        fs::remove_file(&sentinel).unwrap();
+        env::set_var("OWRT_CTRL_REBOOT_CMD", fake.display().to_string());
+        env::set_var("OWRT_CTRL_BOOT_ID_FILE", root.join("no-such-boot-id"));
+        assert!(reboot_action_mode(&s, "confirm=yes", true).is_err());
+        assert!(!marker.exists());
+        assert!(!sentinel.exists(), "command must not run when refused");
+        reboot_test_env_clear();
+    }
+
+    #[test]
+    fn reboot_panel_async_delay_window_and_full_chain() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let (s, root) = temp_settings("rebootasync");
+        let (_up, boot_file) = reboot_test_env(&root, "boot-A");
+        let sentinel = root.join("reboot-ran");
+        let fake = fake_reboot_cmd(&root, &sentinel);
+        env::set_var("OWRT_CTRL_REBOOT_CMD", fake.display().to_string());
+        env::set_var("OWRT_CTRL_REBOOT_DELAY_S", "1");
+        // Panel path stays async: returns before the delay elapses.
+        let start = std::time::Instant::now();
+        let j = reboot_action(&s, "confirm=yes").unwrap();
+        assert!(start.elapsed() < Duration::from_millis(900),
+            "panel reboot must stay async: {:?}", start.elapsed());
+        assert!(j.contains("\"rebooting\":true"), "{j}");
+        let marker = reboot_marker(&s);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "boot_id=boot-A\n");
+        assert!(!sentinel.exists(), "command runs only after delay");
+        // Delay window: apply refused at full strength, and a
+        // second reboot is refused too.
+        let err = apply(&s, &["network.lan.ipaddr=192.168.6.1".into()])
+            .unwrap_err();
+        assert!(err.contains("reboot in progress"), "{err}");
+        assert!(reboot_action(&s, "confirm=yes").is_err());
+        // After the delay the command has run; success keeps marker.
+        thread::sleep(Duration::from_millis(1300));
+        assert!(sentinel.exists(), "async reboot command must run");
+        assert!(marker.exists(), "successful reboot keeps marker till next boot");
+        // Full chain: simulated new boot -> apply succeeds.
+        fs::write(&boot_file, "boot-B\n").unwrap();
+        assert!(boot_recover(&s).unwrap().is_none());
+        assert!(!marker.exists());
+        apply(&s, &["network.lan.ipaddr=192.168.6.1".into()]).unwrap();
+        confirm(&s).unwrap();
+        reboot_test_env_clear();
+    }
     #[test]
     fn stage8_backup_restore_and_tar_validation() {
         let _g = ENV_LOCK.lock().unwrap();
@@ -7275,7 +7560,7 @@ mod tests {
     }
     #[test]
     fn stage8_panel_system_card() {
-        assert!(PANEL_HTML.contains("0.9.1"));
+        assert!(PANEL_HTML.contains("0.9.2"));
         assert!(PANEL_HTML.contains("sys_services"));
         assert!(PANEL_HTML.contains("btn_backup"));
         assert!(PANEL_HTML.contains("btn_reboot"));
@@ -7415,7 +7700,7 @@ mod tests {
     }
     #[test]
     fn stage9_panel_warp_card_no_luci() {
-        assert!(PANEL_HTML.contains("0.9.1"));
+        assert!(PANEL_HTML.contains("0.9.2"));
         assert!(PANEL_HTML.contains("btn_warp_on"));
         assert!(PANEL_HTML.contains("btn_warp_genkey"));
         assert!(PANEL_HTML.contains("f_warp_private_key"));
